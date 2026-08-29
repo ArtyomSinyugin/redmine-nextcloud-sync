@@ -1,0 +1,11 @@
+apiVersion: v2
+name: redmine-nextcloud-sync
+description: One-way Redmine WIP workload synchronization to a Nextcloud calendar
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+keywords:
+  - redmine
+  - nextcloud
+  - caldav
+  - sync

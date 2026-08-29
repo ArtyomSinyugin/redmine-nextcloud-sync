@@ -1,0 +1,110 @@
+# Default values for redmine-nextcloud-sync.
+
+replicaCount: 1
+# The service must run as a single writer of its SQLite state; keep this at 1.
+
+image:
+  # Images must come exclusively from registry.altlinux.org.
+  repository: registry.altlinux.org/alt/redmine-nextcloud-sync
+  tag: "0.1.0"
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+serviceAccount:
+  create: true
+  annotations: {}
+  name: ""
+
+# Service configuration (rendered into /etc/redmine-nextcloud-sync/config.toml).
+config:
+  sourceId: alt-orchestra
+  timezone: Europe/Moscow
+  pollIntervalSeconds: 120
+  requestTimeoutSeconds: 20
+  maxParallelRequests: 4
+  listenAddress: "0.0.0.0:9187"
+  dryRun: false
+  developmentAllowHttp: false
+
+redmine:
+  baseUrl: ""            # e.g. https://redmine.example.test (no trailing slash)
+  apiKeySecretName: redmine-nextcloud-sync-secrets
+  apiKeySecretKey: REDMINE_API_KEY
+  projectIds: []         # empty = all projects visible to the integration user
+  inProgressStatusIds: [3]
+
+nextcloud:
+  calendarUrl: ""        # exact CalDAV URL, e.g. https://cloud.example.test/remote.php/dav/calendars/redmine-sync/team/
+  username: redmine-sync
+  appPasswordSecretName: redmine-nextcloud-sync-secrets
+  appPasswordSecretKey: NEXTCLOUD_APP_PASSWORD
+
+# Team members; redmine_user_id is the stable key, display_name is cosmetic.
+teamMembers: []
+#  - redmineUserId: 17
+#    displayName: "Иван Иванов"
+#    enabled: true
+
+colors:
+  free: "#607D8B"
+  low: "#43A047"
+  normal: "#F9A825"
+  high: "#E53935"
+  overdue: "#000000"
+
+# Secrets are expected in a pre-created Secret (see docs/operations.md).
+existingSecret: ""       # if set, used instead of the per-field secret names
+
+stateStorage:
+  enabled: true
+  size: 1Gi
+  storageClassName: ""
+  accessModes:
+    - ReadWriteOnce
+
+service:
+  type: ClusterIP
+  port: 9187
+
+# Loopback-only by default; expose only inside a trusted network.
+metrics:
+  enabled: true
+  serviceMonitor:
+    enabled: false       # requires the Prometheus Operator CRD
+    interval: 30s
+    namespace: ""
+    labels: {}
+
+livenessProbe:
+  httpGet:
+    path: /health/live
+    port: http
+readinessProbe:
+  httpGet:
+    path: /health/ready
+    port: http
+
+resources:
+  requests:
+    cpu: 50m
+    memory: 64Mi
+  limits:
+    memory: 256Mi
+
+securityContext:
+  runAsNonRoot: true
+  runAsUser: 976
+  fsGroup: 976
+
+podSecurityContext:
+  runAsNonRoot: true
+  seccompProfile:
+    type: RuntimeDefault
+
+nodeSelector: {}
+tolerations: []
+affinity: {}
+podAnnotations: {}

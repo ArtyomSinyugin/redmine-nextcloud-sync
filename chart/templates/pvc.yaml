@@ -1,0 +1,17 @@
+{{- if .Values.stateStorage.enabled }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "rncs.fullname" . }}-state
+  labels:
+    {{- include "rncs.labels" . | nindent 4 }}
+spec:
+  accessModes:
+    {{- toYaml .Values.stateStorage.accessModes | nindent 4 }}
+  resources:
+    requests:
+      storage: {{ .Values.stateStorage.size }}
+  {{- if .Values.stateStorage.storageClassName }}
+  storageClassName: {{ .Values.stateStorage.storageClassName }}
+  {{- end }}
+{{- end }}

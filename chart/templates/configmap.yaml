@@ -1,0 +1,44 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "rncs.fullname" . }}-config
+  labels:
+    {{- include "rncs.labels" . | nindent 4 }}
+data:
+  config.toml: |
+    [service]
+    source_id = "{{ .Values.config.sourceId }}"
+    timezone = "{{ .Values.config.timezone }}"
+    poll_interval_seconds = {{ .Values.config.pollIntervalSeconds }}
+    request_timeout_seconds = {{ .Values.config.requestTimeoutSeconds }}
+    max_parallel_requests = {{ .Values.config.maxParallelRequests }}
+    state_path = "/var/lib/redmine-nextcloud-sync/state.sqlite3"
+    listen_address = "{{ .Values.config.listenAddress }}"
+    dry_run = {{ .Values.config.dryRun }}
+    development_allow_http = {{ .Values.config.developmentAllowHttp | default false }}
+
+    [redmine]
+    base_url = "{{ .Values.redmine.baseUrl }}"
+    api_key_env = "REDMINE_API_KEY"
+    project_ids = [{{ range $i, $id := .Values.redmine.projectIds }}{{ if $i }}, {{ end }}{{ $id }}{{ end }}]
+    in_progress_status_ids = [{{ range $i, $id := .Values.redmine.inProgressStatusIds }}{{ if $i }}, {{ end }}{{ $id }}{{ end }}]
+    page_size = 100
+
+    [nextcloud]
+    calendar_url = "{{ .Values.nextcloud.calendarUrl }}"
+    username = "{{ .Values.nextcloud.username }}"
+    app_password_env = "NEXTCLOUD_APP_PASSWORD"
+
+    [colors]
+    free = "{{ .Values.colors.free }}"
+    low = "{{ .Values.colors.low }}"
+    normal = "{{ .Values.colors.normal }}"
+    high = "{{ .Values.colors.high }}"
+    overdue = "{{ .Values.colors.overdue }}"
+    {{- range .Values.teamMembers }}
+
+    [[team.members]]
+    redmine_user_id = {{ .redmineUserId }}
+    display_name = "{{ .displayName }}"
+    enabled = {{ .enabled | default true }}
+    {{- end }}
