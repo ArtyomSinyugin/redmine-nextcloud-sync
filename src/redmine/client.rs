@@ -189,50 +189,121 @@ impl Client {
         request_with_retries(&self.inner.http, &url, self.inner.api_key.expose_secret()).await
     }
 
-    /// Fetch every page for one project/status pair and validate its own envelope.
+    /// Fetch every page for one project/status pair and validate its envelope.
+    ///
+    /// The first page is fetched alone to fix `total_count` (Redmine does not
+    /// expose it before the response); the remaining offsets are then fetched
+    /// in a single bounded-concurrency pass so they overlap in wall time. Every
+    /// page is validated independently against the fixed `total_count`: correct
+    /// offset, unchanged `total_count`, and progress on every non-final page.
+    /// A failure on any page aborts the whole snapshot.
+    ///
+    /// All in-flight pages of this query hold one shared permit (acquired by
+    /// the caller for the query), so a multi-page query cannot saturate the
+    /// global parallelism limit and starve sibling queries.
     async fn fetch_query(&self, project_id: u64, status_id: u64) -> Result<Vec<IssueDto>, Error> {
-        let mut offset: u64 = 0;
-        let mut expected_total = None;
-        let mut issues = Vec::new();
-        loop {
-            let page = self
-                .fetch_issues_page(project_id, status_id, offset)
-                .await?;
-            if page.offset != offset {
-                return Err(Error::RedmineIncompleteSnapshot {
-                    reason: "server returned an unexpected page offset",
-                    received: issues.len(),
-                });
-            }
-            if expected_total.is_some_and(|total| total != page.total_count) {
-                return Err(Error::RedmineIncompleteSnapshot {
-                    reason: "total_count changed during pagination",
-                    received: issues.len(),
-                });
-            }
-            expected_total.get_or_insert(page.total_count);
-            let fetched = u64::try_from(page.issues.len()).map_err(|_| {
-                Error::RedmineProtocol("page contains too many issues to count".to_owned())
-            })?;
-            if fetched == 0 && offset < page.total_count {
-                return Err(Error::RedmineIncompleteSnapshot {
-                    reason: "pagination made no progress",
-                    received: issues.len(),
-                });
-            }
-            issues.extend(page.issues);
-            tracing::debug!(
-                project_id,
-                status_id,
-                offset,
-                total_count = page.total_count,
-                "redmine issues page fetched"
-            );
-            if offset + fetched >= page.total_count {
-                return Ok(issues);
-            }
-            offset += fetched;
+        let page_size = self.inner.config.page_size;
+        let first = self.fetch_issues_page(project_id, status_id, 0).await?;
+        if first.offset != 0 {
+            return Err(Error::RedmineIncompleteSnapshot {
+                reason: "server returned an unexpected page offset",
+                received: first.issues.len(),
+            });
         }
+        let total = first.total_count;
+        let fetched_first = u64::try_from(first.issues.len()).map_err(|_| {
+            Error::RedmineProtocol("page contains too many issues to count".to_owned())
+        })?;
+        if fetched_first == 0 && total > 0 {
+            return Err(Error::RedmineIncompleteSnapshot {
+                reason: "pagination made no progress",
+                received: first.issues.len(),
+            });
+        }
+
+        let mut issues = first.issues;
+        tracing::debug!(
+            project_id,
+            status_id,
+            offset = 0u64,
+            total_count = total,
+            "redmine issues page fetched"
+        );
+
+        // Remaining page offsets, bounded by the global parallelism limit.
+        let mut offsets: Vec<u64> = Vec::new();
+        let mut offset = fetched_first;
+        while offset < total {
+            offsets.push(offset);
+            offset += u64::from(page_size);
+        }
+        if !offsets.is_empty() {
+            let semaphore = Arc::new(Semaphore::new(self.inner.max_parallel_requests));
+            let page_results = self
+                .fetch_pages(&semaphore, project_id, status_id, offsets)
+                .await;
+            for result in page_results {
+                let (expected_offset, page) = result.inspect_err(
+                    |error| tracing::warn!(%error, "redmine page failed; snapshot aborted"),
+                )?;
+                if page.offset != expected_offset {
+                    return Err(Error::RedmineIncompleteSnapshot {
+                        reason: "server returned an unexpected page offset",
+                        received: issues.len(),
+                    });
+                }
+                if page.total_count != total {
+                    return Err(Error::RedmineIncompleteSnapshot {
+                        reason: "total_count changed during pagination",
+                        received: issues.len(),
+                    });
+                }
+                if page.issues.is_empty() {
+                    return Err(Error::RedmineIncompleteSnapshot {
+                        reason: "pagination made no progress",
+                        received: issues.len(),
+                    });
+                }
+                tracing::debug!(
+                    project_id,
+                    status_id,
+                    offset = page.offset,
+                    total_count = total,
+                    "redmine issues page fetched"
+                );
+                issues.extend(page.issues);
+            }
+        }
+
+        Ok(issues)
+    }
+
+    /// Fetches several page offsets concurrently under the given semaphore.
+    async fn fetch_pages(
+        &self,
+        semaphore: &Arc<Semaphore>,
+        project_id: u64,
+        status_id: u64,
+        offsets: Vec<u64>,
+    ) -> Vec<Result<(u64, IssuesResponse), Error>> {
+        stream::iter(offsets)
+            .map(|offset| {
+                let semaphore = Arc::clone(semaphore);
+                let client = self.clone();
+                async move {
+                    let _permit = semaphore
+                        .acquire_owned()
+                        .await
+                        .expect("semaphore not closed");
+                    client
+                        .fetch_issues_page(project_id, status_id, offset)
+                        .await
+                        .map(|page| (offset, page))
+                }
+            })
+            .buffer_unordered(self.inner.max_parallel_requests)
+            .collect::<Vec<_>>()
+            .await
     }
 }
 
