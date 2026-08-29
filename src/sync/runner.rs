@@ -202,6 +202,11 @@ async fn apply_plan(
         state.delete_managed(params.source_id, &orphan.kind, &orphan.object_id)?;
     }
     let parallelism = caldav.max_parallel_requests();
+    // All successful remote operations are accumulated and persisted in ONE
+    // state transaction at the end (crash-consistent batch).
+    let mut upserts: Vec<crate::state::ManagedObject> = Vec::new();
+    let mut deletes: Vec<(String, String, String)> = Vec::new();
+
     let mut creates = stream::iter(plan.creates)
         .map(|event| async move {
             let result = caldav.create_resource(&event.name, &event.ics).await;
@@ -211,7 +216,7 @@ async fn apply_plan(
         .buffer_unordered(parallelism);
     while let Some(result) = creates.next().await {
         let (event, etag) = result?;
-        persist(state, params.source_id, &event, etag)?;
+        upserts.push(managed_object(params.source_id, &event, etag));
         outcome.created += 1;
     }
     let state_keys: std::collections::HashSet<(String, String)> = state_rows
@@ -250,10 +255,10 @@ async fn apply_plan(
         .buffer_unordered(parallelism);
     while let Some(result) = updates.next().await {
         let (event, etag) = result?;
-        persist(state, params.source_id, &event, etag)?;
+        upserts.push(managed_object(params.source_id, &event, etag));
         outcome.updated += 1;
     }
-    let mut deletes = stream::iter(plan.deletes)
+    let mut delete_ops = stream::iter(plan.deletes)
         .map(|deletion| {
             let etag = live_etag(&etags, &deletion.name)?;
             Ok::<_, Error>((deletion, etag))
@@ -278,15 +283,18 @@ async fn apply_plan(
             result.map(|()| Some(deletion))
         })
         .buffer_unordered(parallelism);
-    while let Some(result) = deletes.next().await {
+    while let Some(result) = delete_ops.next().await {
         if let Some(PlannedDelete {
             kind, object_id, ..
         }) = result?
         {
-            state.delete_managed(params.source_id, &kind, &object_id)?;
+            deletes.push((params.source_id.to_owned(), kind, object_id));
             outcome.deleted += 1;
         }
     }
+
+    // One transaction for every state change of this cycle.
+    state.apply_batch(&upserts, &deletes)?;
     Ok(outcome)
 }
 
@@ -327,13 +335,8 @@ fn live_etag(
         })
 }
 
-fn persist(
-    state: &StateRepository,
-    source_id: &str,
-    event: &DesiredEvent,
-    etag: EntityTag,
-) -> Result<(), Error> {
-    state.upsert_managed(&ManagedObject {
+fn managed_object(source_id: &str, event: &DesiredEvent, etag: EntityTag) -> ManagedObject {
+    ManagedObject {
         source_id: source_id.to_owned(),
         object_kind: event.kind.clone(),
         object_id: event.object_id.clone(),
@@ -342,8 +345,7 @@ fn persist(
         etag: Some(etag),
         payload_hash: event.payload_hash.clone(),
         sequence: event.sequence,
-    })?;
-    Ok(())
+    }
 }
 
 fn now_rfc3339() -> String {

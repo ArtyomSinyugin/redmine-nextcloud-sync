@@ -224,6 +224,64 @@ impl StateRepository {
         Ok(())
     }
 
+    /// Applies all state changes of one successful sync cycle inside a single
+    /// transaction with prepared statements: either every change lands or none
+    /// does (crash-consistent).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StateError::Sqlite`] when any statement fails; the transaction
+    /// is rolled back.
+    pub fn apply_batch(
+        &self,
+        upserts: &[ManagedObject],
+        deletes: &[(String, String, String)],
+    ) -> Result<(), StateError> {
+        let mut connection = self.lock()?;
+        let transaction = connection.transaction()?;
+
+        {
+            let mut upsert_statement = transaction.prepare(
+                r"INSERT INTO managed_objects (
+                    source_id, object_kind, object_id, href, uid, etag, payload_hash,
+                    sequence, updated_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, datetime('now'))
+                ON CONFLICT (source_id, object_kind, object_id) DO UPDATE SET
+                    href = excluded.href,
+                    uid = excluded.uid,
+                    etag = excluded.etag,
+                    payload_hash = excluded.payload_hash,
+                    sequence = excluded.sequence,
+                    updated_at = datetime('now');
+                ",
+            )?;
+            for object in upserts {
+                upsert_statement.execute(params![
+                    object.source_id,
+                    object.object_kind,
+                    object.object_id,
+                    object.href,
+                    object.uid,
+                    object.etag.as_ref().map(EntityTag::as_str),
+                    object.payload_hash,
+                    i64::from(object.sequence),
+                ])?;
+            }
+        }
+
+        if !deletes.is_empty() {
+            let mut delete_statement = transaction.prepare(
+                "DELETE FROM managed_objects WHERE source_id = ?1 AND object_kind = ?2 AND object_id = ?3",
+            )?;
+            for (source_id, object_kind, object_id) in deletes {
+                delete_statement.execute(params![source_id, object_kind, object_id])?;
+            }
+        }
+
+        transaction.commit()?;
+        Ok(())
+    }
+
     /// Inserts a new sync run row in the `running` state.
     ///
     /// # Errors
@@ -326,6 +384,36 @@ mod tests {
             payload_hash: hash.to_owned(),
             sequence: 1,
         }
+    }
+
+    #[test]
+    fn apply_batch_is_atomic_and_persists_all_changes() {
+        let (_dir, repo) = repo();
+        // Seed one object that the batch will delete.
+        repo.upsert_managed(&object("task", "999", "stale"))
+            .expect("seed");
+
+        repo.apply_batch(
+            &[
+                object("task", "381", "hash-a"),
+                object("member_summary", "17", "hash-b"),
+            ],
+            &[(
+                "alt-orchestra".to_owned(),
+                "task".to_owned(),
+                "999".to_owned(),
+            )],
+        )
+        .expect("batch must apply");
+
+        let rows = repo.list_managed("alt-orchestra").expect("list");
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().any(|r| r.object_id == "381"));
+        assert!(rows.iter().any(|r| r.object_id == "17"));
+        assert!(
+            !rows.iter().any(|r| r.object_id == "999"),
+            "deleted object is gone"
+        );
     }
 
     #[test]

@@ -368,6 +368,80 @@ async fn foreign_object_is_never_touched() {
 }
 
 #[tokio::test]
+async fn crash_between_put_and_state_is_recovered_by_next_cycle() {
+    // Simulates a process death after successful CalDAV writes but before the
+    // state transaction committed: the next full cycle must re-adopt the live
+    // objects (ownership verified from calendar-data) and converge.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state_path = dir.path().join("state.sqlite3");
+    let state = StateRepository::open(&state_path).expect("state must open");
+
+    // First run: creates both objects; then the process "crashes" before the
+    // state transaction — emulate by truncating the managed_objects table.
+    {
+        let server = MockServer::start().await;
+        mount_listing(&server, &[]).await;
+        Mock::given(method("PUT"))
+            .respond_with(ResponseTemplate::new(201).insert_header("ETag", "\"crashed\""))
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        let outcome = run_sync_once(
+            &params(vec![issue(381, 17, 24)]).borrow(),
+            &client(&server.uri()),
+            &state,
+        )
+        .await
+        .expect("first sync");
+        assert_eq!(outcome.created, 2);
+    }
+
+    // Emulate the crash: drop all state rows (the transaction never committed).
+    {
+        let connection = rusqlite::Connection::open(&state_path).expect("inspect");
+        connection
+            .execute("DELETE FROM managed_objects", [])
+            .expect("wipe state");
+    }
+
+    // Second run: the calendar still has both objects (the mock listing returns
+    // them); with no SQLite rows they must be re-adopted, not deleted.
+    {
+        let server = MockServer::start().await;
+        mount_listing(
+            &server,
+            &[
+                "rm-alt-orchestra-issue-381.ics",
+                "rm-alt-orchestra-summary-17.ics",
+            ],
+        )
+        .await;
+        mount_owned_get(&server, "rm-alt-orchestra-issue-381.ics").await;
+        mount_owned_get(&server, "rm-alt-orchestra-summary-17.ics").await;
+        Mock::given(method("PUT"))
+            .respond_with(ResponseTemplate::new(204).insert_header("ETag", "\"recovered\""))
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        let outcome = run_sync_once(
+            &params(vec![issue(381, 17, 24)]).borrow(),
+            &client(&server.uri()),
+            &state,
+        )
+        .await
+        .expect("recovery sync");
+        assert_eq!(outcome.deleted, 0, "live objects are never deleted blindly");
+        assert_eq!(outcome.updated, 2, "both objects are re-adopted");
+
+        // State is repopulated by the single batch transaction.
+        let rows = state.list_managed(SOURCE).expect("list");
+        assert_eq!(rows.len(), 2);
+    }
+}
+
+#[tokio::test]
 async fn dry_run_does_not_write_sync_journal() {
     let dir = tempfile::tempdir().expect("tempdir");
     let state_path = dir.path().join("state.sqlite3");
