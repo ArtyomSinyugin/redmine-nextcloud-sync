@@ -15,7 +15,7 @@ Nextcloud. Redmine остаётся единственным источнико�
 
 ## Состояние разработки
 
-Реализован этап 5:
+Реализованы этапы 1–7:
 
 - каркас Rust-проекта;
 - загрузка и строгая валидация TOML-конфигурации;
@@ -87,10 +87,18 @@ Nextcloud. Redmine остаётся единственным источнико�
   (получено/создано/обновлено/удалено) для готовности к readiness-check;
 - end-to-end reconciliation-тесты на wiremock + реальном SQLite: первый запуск
   создаёт события, второй — no-op; закрытая задача удаляется вместе со строкой
-  состояния; чужие объекты не изменяются.
+  состояния; чужие объекты не изменяются;
+- демон: poll loop с jitter и exponential backoff, graceful shutdown по
+  SIGTERM/SIGINT, HTTP loopback `/health/live`, `/health/ready`, `/metrics`
+  (Prometheus text format), структурированные JSON-логи через `tracing`;
+- CLI: `run`, `sync-once [--dry-run]`, `check [--write-test]`,
+  `list-redmine-statuses`, `list-active-assignees`;
+- защита единственного писателя SQLite: эксклюзивный file lock на
+  `<state_path>.lock`; второй экземпляр завершается понятной ошибкой;
+- упаковка для ALT Linux: systemd unit с hardening, sysusers.d, tmpfiles.d,
+  пример `/etc/sysconfig` (секреты, `0600`), RPM spec; документация в `docs/`.
 
-Демон с health/metrics, упаковка ALT Linux и helm-чарт будут добавляться
-следующими этапами.
+Helm-чарт (этап 8) будет добавлен следующим этапом.
 
 ## Проверка
 
@@ -107,8 +115,19 @@ cargo test --all-targets
 ```shell
 export REDMINE_API_KEY='...'
 export NEXTCLOUD_APP_PASSWORD='...'
-cargo run -- --config ./config.toml
+cargo run -- --config ./config.toml check --write-test
+cargo run -- --config ./config.toml sync-once --dry-run
+cargo run -- --config ./config.toml sync-once
 ```
 
 HTTP запрещён по умолчанию. `development_allow_http = true` предназначен только для
 локальных тестовых стендов.
+
+## Документация
+
+- [`docs/architecture.md`](docs/architecture.md) — модули и инварианты;
+- [`docs/operations.md`](docs/operations.md) — установка, настройка Redmine/Nextcloud,
+  systemd, наблюдаемость, типовые инциденты;
+- [`docs/security.md`](docs/security.md) — секреты, TLS, hardening, приватность;
+- [`docs/decisions/`](docs/decisions/) — архитектурные решения (ADR);
+- [`packaging/alt/`](packaging/alt/) — systemd unit, sysusers.d, tmpfiles.d, RPM spec.

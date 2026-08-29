@@ -1,0 +1,32 @@
+[Unit]
+Description=Redmine to Nextcloud workload synchronization
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=redmine-nextcloud-sync
+Group=redmine-nextcloud-sync
+EnvironmentFile=-/etc/sysconfig/redmine-nextcloud-sync
+ExecStart=/usr/bin/redmine-nextcloud-sync run --config /etc/redmine-nextcloud-sync/config.toml
+Restart=on-failure
+RestartSec=10s
+TimeoutStopSec=30s
+UMask=0077
+
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+ReadWritePaths=/var/lib/redmine-nextcloud-sync
+
+[Install]
+WantedBy=multi-user.target

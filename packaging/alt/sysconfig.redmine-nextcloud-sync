@@ -1,0 +1,7 @@
+# /etc/sysconfig/redmine-nextcloud-sync
+#
+# Secrets for the redmine-nextcloud-sync service. Keep this file at 0600;
+# it is loaded by systemd via EnvironmentFile and never logged.
+
+export REDMINE_API_KEY=''
+export NEXTCLOUD_APP_PASSWORD=''

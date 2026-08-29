@@ -1,0 +1,2 @@
+# redmine-nextcloud-sync — dedicated system user and group.
+u redmine-nextcloud-sync - "Redmine to Nextcloud sync" /var/lib/redmine-nextcloud-sync /usr/sbin/nologin

@@ -1,0 +1,126 @@
+# Эксплуатация на ALT Linux
+
+## Пути
+
+| Путь | Назначение |
+| --- | --- |
+| `/usr/bin/redmine-nextcloud-sync` | бинарный файл |
+| `/etc/redmine-nextcloud-sync/config.toml` | конфигурация (`%config(noreplace)`) |
+| `/etc/sysconfig/redmine-nextcloud-sync` | секреты, права `0600` |
+| `/var/lib/redmine-nextcloud-sync/` | SQLite + instance lock (создаётся через tmpfiles.d) |
+
+Логи пишутся в journald (JSON-формат `tracing`).
+
+## Установка из RPM
+
+```shell
+rpm -i redmine-nextcloud-sync-0.1.0-alt1.x86_64.rpm
+systemctl daemon-reload
+systemd-tmpfiles --create
+systemd-sysusers
+```
+
+Пакет создаёт системного пользователя `redmine-nextcloud-sync` и каталог
+состояния; реальные секреты в пакет не входят.
+
+## Начальная настройка
+
+### Redmine
+
+1. Создайте отдельного интеграционного пользователя с правом только на чтение
+   задач нужных проектов (без права изменять задачи).
+2. Получите API key этого пользователя.
+3. Найдите числовой ID статуса «В работе»:
+
+   ```shell
+   export REDMINE_API_KEY='...'
+   redmine-nextcloud-sync --config /etc/redmine-nextcloud-sync/config.toml list-redmine-statuses
+   ```
+
+4. Соберите `project_ids` и идентификаторы участников команды:
+
+   ```shell
+   redmine-nextcloud-sync --config ... list-active-assignees
+   ```
+
+5. Заполните `[redmine]` и `[[team.members]]` в `config.toml`.
+
+### Nextcloud
+
+1. Создайте технического пользователя (например, `redmine-sync`) и пароль
+   приложения для WebDAV-клиентов.
+2. Создайте отдельный календарь «Redmine — загрузка команды» под этим
+   пользователем; расшарьте его команде только на чтение.
+3. Скопируйте точный CalDAV URL календаря
+   (`https://cloud.example.test/remote.php/dav/calendars/redmine-sync/<calendar>/`).
+4. Заполните `[nextcloud]` в `config.toml`.
+
+### Секреты
+
+```shell
+cat > /etc/sysconfig/redmine-nextcloud-sync <<'EOF'
+export REDMINE_API_KEY='...'
+export NEXTCLOUD_APP_PASSWORD='...'
+EOF
+chmod 0600 /etc/sysconfig/redmine-nextcloud-sync
+```
+
+## Проверка перед запуском
+
+```shell
+sudo -u redmine-nextcloud-sync \
+  RUST_LOG=info redmine-nextcloud-sync --config /etc/redmine-nextcloud-sync/config.toml check --write-test
+```
+
+`check` проверяет конфигурацию, доступность Redmine и API-ключа, календарь
+Nextcloud и SQLite. `--write-test` создаёт и сразу удаляет техническое событие,
+доказывая право записи (простой PROPFIND его не доказывает).
+
+Затем:
+
+```shell
+... sync-once --dry-run   # план изменений без записи
+... sync-once             # первый реальный цикл
+```
+
+## Запуск как сервис
+
+```shell
+systemctl enable --now redmine-nextcloud-sync
+journalctl -u redmine-nextcloud-sync -f
+```
+
+Перезагрузка после обновления конфигурации:
+
+```shell
+systemctl reload-or-restart redmine-nextcloud-sync   # SIGTERM, graceful shutdown
+```
+
+## Наблюдаемость
+
+| Endpoint | Назначение |
+| --- | --- |
+| `GET 127.0.0.1:9187/health/live` | процесс жив и event loop не остановлен |
+| `GET 127.0.0.1:9187/health/ready` | есть успешная синхронизация свежее порога |
+| `GET 127.0.0.1:9187/metrics` | Prometheus text format |
+
+HTTP слушает только loopback; адрес меняется через `service.listen_address`.
+
+## Типовые инциденты
+
+- **401/403 от Nextcloud** — readiness становится `not_ready`; проверьте пароль
+  приложения (его можно отозвать и выпустить заново).
+- **`Locked: another service instance...`** — уже запущен второй экземпляр с той
+  же базой состояния; остановите дубликат.
+- **`RedmineIncompleteSnapshot`** — Redmine не вернул полный снимок (таймаут,
+  5xx после исчерпания повторов); удаления в этом цикле не выполнялись, данные
+  предыдущего цикла сохранены; повтор произойдёт автоматически.
+
+## Известные ограничения
+
+- Просрочка выделяется чёрным цветом + текстовый префикс `⚠ ПРОСРОЧЕНО` +
+  категория `OVERDUE`. Если конкретная тема Nextcloud показывает `COLOR:#000000`
+  недостаточно контрастно, не модифицируйте CSS: рассмотрите отдельный календарь
+  просроченных задач (задел следующей версии).
+- Sводные события живут на текущей дате и обновляются в place; история
+  ежедневных сводок не накапливается.

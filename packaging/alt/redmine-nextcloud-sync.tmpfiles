@@ -1,0 +1,3 @@
+# State directory owned by the service user. The SQLite database and the
+# instance lock file are created at runtime with 0600 (UMask=0077).
+d /var/lib/redmine-nextcloud-sync 0700 redmine-nextcloud-sync redmine-nextcloud-sync -
