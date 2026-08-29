@@ -60,3 +60,34 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- define "rncs.tomlString" -}}
 {{ toJson . }}
 {{- end }}
+
+{{/*
+Domain invariants JSON Schema cannot express. Fail fast at template time.
+*/}}
+{{- define "rncs.validateValues" -}}
+{{- if not .Values.secrets.existingSecret -}}
+{{- fail "secrets.existingSecret is required: create the credentials Secret first (the chart never creates one)" -}}
+{{- end -}}
+{{- $seen := list -}}
+{{- range .Values.teamMembers -}}
+{{- if has .redmineUserId $seen -}}
+{{- fail (printf "duplicate teamMembers.redmineUserId: %v" .redmineUserId) -}}
+{{- end -}}
+{{- $seen = append $seen .redmineUserId -}}
+{{- end -}}
+{{- if and .Values.tls.ca.configMapName .Values.tls.ca.secretName -}}
+{{- fail "tls.ca.configMapName and tls.ca.secretName are mutually exclusive" -}}
+{{- end -}}
+{{- if and (not .Values.persistence.enabled) .Values.persistence.existingClaim -}}
+{{- fail "persistence.existingClaim requires persistence.enabled=true" -}}
+{{- end -}}
+{{- if and .Values.metrics.serviceMonitor.enabled (not .Values.service.enabled) -}}
+{{- fail "metrics.serviceMonitor.enabled requires service.enabled=true" -}}
+{{- end -}}
+{{- if and .Values.image.digest (not (regexMatch `^sha256:[0-9a-f]{64}$` .Values.image.digest)) -}}
+{{- fail (printf "image.digest must match sha256:<64 hex>, got %q" .Values.image.digest) -}}
+{{- end -}}
+{{- if .Values.config.developmentAllowHttp -}}
+{{- printf "WARNING: developmentAllowHttp=true allows plain HTTP to Redmine/Nextcloud; do not use in production\n" -}}
+{{- end -}}
+{{- end }}
