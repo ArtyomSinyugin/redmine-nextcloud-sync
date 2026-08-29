@@ -130,13 +130,8 @@ fn ready_handler(
     )
 }
 
-async fn metrics_handler() -> Result<(StatusCode, String), StatusCode> {
+async fn metrics_handler() -> String {
     encode_metrics()
-        .map(|body| (StatusCode::OK, body))
-        .map_err(|_| {
-            tracing::error!("failed to encode prometheus metrics");
-            StatusCode::INTERNAL_SERVER_ERROR
-        })
 }
 
 /// Starts the loopback HTTP server and serves requests until `cancel` fires.

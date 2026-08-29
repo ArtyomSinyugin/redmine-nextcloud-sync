@@ -2,174 +2,192 @@
 
 use std::sync::OnceLock;
 
-use prometheus::{Encoder, Histogram, IntCounterVec, IntGauge, IntGaugeVec, TextEncoder};
+use prometheus_client::{
+    encoding::{EncodeLabelSet, text::encode},
+    metrics::{counter::Counter, family::Family, gauge::Gauge, histogram::Histogram},
+    registry::Registry,
+};
 
-/// Metrics registry for one service instance.
+/// Metrics for one service instance.
 #[derive(Debug)]
 pub struct Metrics {
-    pub runs_total: IntCounterVec,
-    pub last_success_timestamp_seconds: IntGauge,
+    pub runs_total: Family<RunKey, Counter>,
+    pub last_success_timestamp_seconds: Gauge,
     pub sync_duration_seconds: Histogram,
-    pub active_issues: IntGauge,
-    pub overdue_issues: IntGauge,
-    pub team_members: IntGauge,
-    pub issues_without_dates: IntGauge,
-    pub issues_invalid_date_range: IntGauge,
-    pub issues_unassigned: IntGauge,
-    pub issues_outside_team: IntGauge,
-    pub caldav_operations_total: IntCounterVec,
-    pub redmine_requests_total: IntCounterVec,
-    pub member_active_issues: IntGaugeVec,
-    pub member_overdue_issues: IntGaugeVec,
+    pub active_issues: Gauge,
+    pub overdue_issues: Gauge,
+    pub team_members: Gauge,
+    pub issues_without_dates: Gauge,
+    pub issues_invalid_date_range: Gauge,
+    pub issues_unassigned: Gauge,
+    pub issues_outside_team: Gauge,
+    pub caldav_operations_total: Family<CalDavKey, Counter>,
+    pub redmine_requests_total: Family<ResultKey, Counter>,
+    pub member_active_issues: Family<MemberKey, Gauge>,
+    pub member_overdue_issues: Family<MemberKey, Gauge>,
 }
 
-impl Default for Metrics {
-    fn default() -> Self {
-        let runs_total = prometheus::register_int_counter_vec!(
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+pub struct RunKey {
+    pub result: String,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+pub struct CalDavKey {
+    pub operation: String,
+    pub result: String,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+pub struct ResultKey {
+    pub result: String,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+pub struct MemberKey {
+    pub member_id: String,
+}
+
+impl Metrics {
+    fn new() -> (Self, Registry) {
+        let mut registry = Registry::default();
+        let metrics = Self {
+            runs_total: Family::default(),
+            last_success_timestamp_seconds: Gauge::default(),
+            sync_duration_seconds: Histogram::new([
+                0.5, 1.0, 2.5, 5.0, 10.0, 20.0, 30.0, 60.0, 120.0, 300.0,
+            ]),
+            active_issues: Gauge::default(),
+            overdue_issues: Gauge::default(),
+            team_members: Gauge::default(),
+            issues_without_dates: Gauge::default(),
+            issues_invalid_date_range: Gauge::default(),
+            issues_unassigned: Gauge::default(),
+            issues_outside_team: Gauge::default(),
+            caldav_operations_total: Family::default(),
+            redmine_requests_total: Family::default(),
+            member_active_issues: Family::default(),
+            member_overdue_issues: Family::default(),
+        };
+        registry.register(
             "redmine_nextcloud_sync_runs_total",
             "Sync cycles finished, by result",
-            &["result"],
-        )
-        .expect("metric name is unique");
-
-        let last_success_timestamp_seconds = prometheus::register_int_gauge!(
+            metrics.runs_total.clone(),
+        );
+        registry.register(
             "redmine_nextcloud_last_success_timestamp_seconds",
-            "Unix timestamp of the last successful sync cycle"
-        )
-        .expect("metric name is unique");
-
-        let sync_duration_seconds = prometheus::register_histogram!(
+            "Unix timestamp of the last successful sync cycle",
+            metrics.last_success_timestamp_seconds.clone(),
+        );
+        registry.register(
             "redmine_nextcloud_sync_duration_seconds",
             "Duration of a sync cycle in seconds",
-            vec![0.5, 1.0, 2.5, 5.0, 10.0, 20.0, 30.0, 60.0, 120.0, 300.0,]
-        )
-        .expect("metric name is unique");
-
-        let active_issues = prometheus::register_int_gauge!(
+            metrics.sync_duration_seconds.clone(),
+        );
+        registry.register(
             "redmine_nextcloud_active_issues",
-            "Active issues in the last complete snapshot"
-        )
-        .expect("metric name is unique");
-
-        let overdue_issues = prometheus::register_int_gauge!(
+            "Active issues in the last complete snapshot",
+            metrics.active_issues.clone(),
+        );
+        registry.register(
             "redmine_nextcloud_overdue_issues",
-            "Overdue issues among active team issues"
-        )
-        .expect("metric name is unique");
-
-        let team_members = prometheus::register_int_gauge!(
+            "Overdue issues among active team issues",
+            metrics.overdue_issues.clone(),
+        );
+        registry.register(
             "redmine_nextcloud_team_members",
-            "Enabled team members in the configuration"
-        )
-        .expect("metric name is unique");
-
-        let issues_without_dates = prometheus::register_int_gauge!(
+            "Enabled team members in the configuration",
+            metrics.team_members.clone(),
+        );
+        registry.register(
             "redmine_nextcloud_issues_without_dates",
-            "Active issues without any date"
-        )
-        .expect("metric name is unique");
-
-        let issues_invalid_date_range = prometheus::register_int_gauge!(
+            "Active issues without any date",
+            metrics.issues_without_dates.clone(),
+        );
+        registry.register(
             "redmine_nextcloud_issues_invalid_date_range",
-            "Active issues whose start date is after the due date"
-        )
-        .expect("metric name is unique");
-
-        let issues_unassigned = prometheus::register_int_gauge!(
+            "Active issues whose start date is after the due date",
+            metrics.issues_invalid_date_range.clone(),
+        );
+        registry.register(
             "redmine_nextcloud_issues_unassigned",
-            "Active issues without an assignee"
-        )
-        .expect("metric name is unique");
-
-        let issues_outside_team = prometheus::register_int_gauge!(
+            "Active issues without an assignee",
+            metrics.issues_unassigned.clone(),
+        );
+        registry.register(
             "redmine_nextcloud_issues_outside_team",
-            "Active issues assigned to users outside the configured team"
-        )
-        .expect("metric name is unique");
-
-        let caldav_operations_total = prometheus::register_int_counter_vec!(
+            "Active issues assigned to users outside the configured team",
+            metrics.issues_outside_team.clone(),
+        );
+        registry.register(
             "redmine_nextcloud_caldav_operations_total",
             "CalDAV write operations, by operation and result",
-            &["operation", "result"],
-        )
-        .expect("metric name is unique");
-
-        let redmine_requests_total = prometheus::register_int_counter_vec!(
+            metrics.caldav_operations_total.clone(),
+        );
+        registry.register(
             "redmine_nextcloud_redmine_requests_total",
             "Redmine HTTP requests, by result",
-            &["result"],
-        )
-        .expect("metric name is unique");
-
-        let member_active_issues = prometheus::register_int_gauge_vec!(
+            metrics.redmine_requests_total.clone(),
+        );
+        registry.register(
             "redmine_nextcloud_member_active_issues",
             "Active issues per team member (numeric Redmine user id)",
-            &["member_id"],
-        )
-        .expect("metric name is unique");
-
-        let member_overdue_issues = prometheus::register_int_gauge_vec!(
+            metrics.member_active_issues.clone(),
+        );
+        registry.register(
             "redmine_nextcloud_member_overdue_issues",
             "Overdue issues per team member (numeric Redmine user id)",
-            &["member_id"],
-        )
-        .expect("metric name is unique");
-
-        Self {
-            runs_total,
-            last_success_timestamp_seconds,
-            sync_duration_seconds,
-            active_issues,
-            overdue_issues,
-            team_members,
-            issues_without_dates,
-            issues_invalid_date_range,
-            issues_unassigned,
-            issues_outside_team,
-            caldav_operations_total,
-            redmine_requests_total,
-            member_active_issues,
-            member_overdue_issues,
-        }
+            metrics.member_overdue_issues.clone(),
+        );
+        (metrics, registry)
     }
 }
 
-/// Returns the process-wide metrics registry, initializing it on first use.
+struct Global {
+    metrics: Metrics,
+    registry: Registry,
+}
+
+fn global() -> &'static Global {
+    static GLOBAL: OnceLock<Global> = OnceLock::new();
+    GLOBAL.get_or_init(|| {
+        let (metrics, registry) = Metrics::new();
+        Global { metrics, registry }
+    })
+}
+
+/// Returns the process-wide metrics state, initializing it on first use.
 #[must_use]
 pub fn global_metrics() -> &'static Metrics {
-    static METRICS: OnceLock<Metrics> = OnceLock::new();
-    METRICS.get_or_init(Metrics::default)
+    &global().metrics
+}
+
+/// Renders all metrics in the Prometheus text exposition format.
+#[must_use]
+pub fn encode_metrics() -> String {
+    let mut buffer = String::new();
+    // Writing to a `String` cannot fail, so this always succeeds.
+    let _ = encode(&mut buffer, &global().registry);
+    buffer
 }
 
 pub fn record_caldav(operation: &str, succeeded: bool) {
     global_metrics()
         .caldav_operations_total
-        .with_label_values(&[operation, if succeeded { "success" } else { "failure" }])
+        .get_or_create(&CalDavKey {
+            operation: operation.to_owned(),
+            result: if succeeded { "success" } else { "failure" }.to_owned(),
+        })
         .inc();
 }
 
 pub fn record_redmine(succeeded: bool) {
     global_metrics()
         .redmine_requests_total
-        .with_label_values(&[if succeeded { "success" } else { "failure" }])
+        .get_or_create(&ResultKey {
+            result: if succeeded { "success" } else { "failure" }.to_owned(),
+        })
         .inc();
-}
-
-/// Renders all registered collectors in the Prometheus text exposition format.
-///
-/// # Errors
-///
-/// Returns an error when encoding fails (practically impossible for the text
-/// encoder, but kept typed for future formats).
-pub fn encode_metrics() -> Result<String, prometheus::Error> {
-    let encoder = TextEncoder::new();
-    let metric_families = prometheus::gather();
-    let mut buffer = Vec::new();
-    encoder.encode(&metric_families, &mut buffer)?;
-    String::from_utf8(buffer).map_err(|_| {
-        // The text encoder always emits valid UTF-8; keep the error typed.
-        prometheus::Error::Msg("encoded metrics are not valid UTF-8".to_owned())
-    })
 }
 
 #[cfg(test)]
@@ -179,7 +197,7 @@ mod tests {
     #[test]
     fn encodes_registered_metrics() {
         global_metrics().active_issues.set(7);
-        let output = encode_metrics().expect("encode");
+        let output = encode_metrics();
         assert!(output.contains("redmine_nextcloud_active_issues 7"));
     }
 }

@@ -13,12 +13,12 @@ chrono = { version = "0.4.45", features = ["serde"] }
 chrono-tz = { version = "0.10.4", features = ["serde"] }
 clap = { version = "4.6.0", features = ["derive"] }
 futures-util = "0.3.34"
+fs4 = "1.1.0"
 httpdate = "1.0.3"
 icalendar = "0.17.13"
 quick-xml = { version = "0.41.0", features = ["serialize"] }
 rand = "0.10.2"
 reqwest = { version = "0.12", default-features = false, features = ["json", "charset", "rustls-tls", "http2"] }
-prometheus = "0.14.0"
 rusqlite = { version = "0.40.2", features = ["bundled"] }
 secrecy = "0.10.3"
 serde = { version = "1.0.229", features = ["derive"] }
@@ -31,6 +31,7 @@ tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.20", default-features = false, features = ["env-filter", "fmt", "json"] }
 url = { version = "2.5.8", features = ["serde"] }
 uuid = { version = "1.26.0", features = ["v4", "serde"] }
+prometheus-client = "0.25.0"
 
 [dev-dependencies]
 tempfile = "3.23.0"

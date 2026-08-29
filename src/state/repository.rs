@@ -1,6 +1,6 @@
 //! SQLite-backed repository for managed objects and sync run journal.
 
-use std::path::Path;
+use std::{fs::OpenOptions, path::Path};
 
 use rusqlite::{Connection, OpenFlags, params};
 
@@ -41,6 +41,13 @@ pub enum StateError {
     },
     #[error("state database lock is poisoned")]
     Poisoned,
+    #[error("another service instance is using state database {0}")]
+    Locked(std::path::PathBuf),
+    #[error("cannot lock state database {path}: {source}")]
+    Lock {
+        path: std::path::PathBuf,
+        source: std::io::Error,
+    },
 }
 
 /// A handle to the SQLite state database.
@@ -51,6 +58,7 @@ pub enum StateError {
 /// rusqlite calls synchronous (rusqlite connections are not `Sync`).
 pub struct StateRepository {
     connection: std::sync::Mutex<Connection>,
+    _instance_lock: Option<std::fs::File>,
 }
 
 impl std::fmt::Debug for StateRepository {
@@ -78,6 +86,34 @@ impl StateRepository {
             }
         }
 
+        let lock_path = path.with_extension("lock");
+        let instance_lock = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(|source| StateError::Lock {
+                path: lock_path.clone(),
+                source,
+            })?;
+        // On Rust >= 1.89 the inherent std `File::try_lock` shadows fs4's trait
+        // method, so reference its error type explicitly. The crate MSRV is
+        // 1.85; on that toolchain the call resolves to the fs4 trait method,
+        // whose error has the same shape.
+        #[allow(clippy::incompatible_msrv)]
+        match instance_lock.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(StateError::Locked(path.to_path_buf()));
+            }
+            Err(std::fs::TryLockError::Error(source)) => {
+                return Err(StateError::Lock {
+                    path: lock_path,
+                    source,
+                });
+            }
+        }
+
         let connection = Connection::open(path).map_err(|source| StateError::Open {
             path: path.to_path_buf(),
             source,
@@ -93,6 +129,7 @@ impl StateRepository {
 
         Ok(Self {
             connection: std::sync::Mutex::new(connection),
+            _instance_lock: Some(instance_lock),
         })
     }
 
@@ -109,6 +146,7 @@ impl StateRepository {
             })?;
         Ok(Self {
             connection: std::sync::Mutex::new(connection),
+            _instance_lock: None,
         })
     }
 
@@ -321,5 +359,16 @@ mod tests {
         repo.delete_managed("alt-orchestra", "task", "381")
             .expect("delete");
         assert!(repo.list_managed("alt-orchestra").expect("list").is_empty());
+    }
+
+    #[test]
+    fn rejects_second_writer_for_same_database() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("state.sqlite3");
+        let _first = StateRepository::open(&path).expect("first writer");
+        assert!(matches!(
+            StateRepository::open(&path),
+            Err(StateError::Locked(locked)) if locked == path
+        ));
     }
 }

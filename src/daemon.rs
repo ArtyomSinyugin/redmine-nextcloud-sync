@@ -138,7 +138,12 @@ pub async fn sync_cycle(
     match &result {
         Ok(outcome) => {
             let metrics = global_metrics();
-            metrics.runs_total.with_label_values(&["success"]).inc();
+            metrics
+                .runs_total
+                .get_or_create(&crate::telemetry::RunKey {
+                    result: "success".into(),
+                })
+                .inc();
             metrics
                 .last_success_timestamp_seconds
                 .set(dtstamp.timestamp());
@@ -151,7 +156,9 @@ pub async fn sync_cycle(
         Err(error) => {
             global_metrics()
                 .runs_total
-                .with_label_values(&["failure"])
+                .get_or_create(&crate::telemetry::RunKey {
+                    result: "failure".into(),
+                })
                 .inc();
             runtime.readiness.failure(error.to_string());
         }
@@ -195,17 +202,19 @@ fn update_gauges(snapshot: &crate::domain::WorkloadSnapshot, team_members: usize
         .issues_outside_team
         .set(i64::try_from(snapshot.diagnostics.issues_outside_team).unwrap_or(0));
 
-    metrics.member_active_issues.reset();
-    metrics.member_overdue_issues.reset();
+    // prometheus-client has no per-family reset; members that disappear from
+    // the snapshot keep their last value, which is acceptable for gauges.
     for member in &snapshot.members {
         let id = member.member.redmine_user_id.to_string();
         metrics
             .member_active_issues
-            .with_label_values(&[id.as_str()])
+            .get_or_create(&crate::telemetry::MemberKey {
+                member_id: id.clone(),
+            })
             .set(i64::try_from(member.active_issue_ids.len()).unwrap_or(0));
         metrics
             .member_overdue_issues
-            .with_label_values(&[id.as_str()])
+            .get_or_create(&crate::telemetry::MemberKey { member_id: id })
             .set(i64::try_from(member.overdue_issue_count).unwrap_or(0));
     }
 }
