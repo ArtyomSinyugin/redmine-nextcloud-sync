@@ -113,8 +113,9 @@ impl CalDavClient {
         &self.inner.source_id_prefix
     }
 
-    /// Checks that the calendar exists, credentials are valid, and the
-    /// technical user has write access (PROPFIND Depth 0).
+    /// Checks that the calendar exists and credentials allow DAV access.
+    /// Write permission requires an explicit write test and cannot be inferred
+    /// from `PROPFIND` alone.
     ///
     /// # Errors
     ///
