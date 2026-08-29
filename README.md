@@ -15,7 +15,7 @@ Nextcloud. Redmine остаётся единственным источнико�
 
 ## Состояние разработки
 
-Реализован этап 3:
+Реализован этап 4:
 
 - каркас Rust-проекта;
 - загрузка и строгая валидация TOML-конфигурации;
@@ -49,10 +49,26 @@ Nextcloud. Redmine остаётся единственным источнико�
   - CRLF, folding длинных строк, UTF-8/кириллица;
   - произвольные `X-` свойства для идентификации источника и владельца;
   - snapshot-тесты событий (task event, overdue task, free summary,
-    high summary с просрочкой) зафиксированы в `tests/calendar_snapshots.rs`.
+    high summary с просрочкой) зафиксированы в `tests/calendar_snapshots.rs`;
+- CalDAV-клиент для Nextcloud DAV endpoint:
+  - `PROPFIND` Depth 0 для проверки календаря (существование, аутентификация,
+    права записи);
+  - `PROPFIND` Depth 1 для перечисления объектов с ETag и content-type;
+  - создание ресурса: `PUT` с `If-None-Match: *`;
+  - обновление: `PUT` с `If-Match: "<etag>"`; при `412 Precondition Failed`
+    повторное получение ETag и одна повторная попытка;
+  - удаление: `DELETE` с `If-Match: "<etag>"`; аналогичный retry на 412;
+  - разбор XML `207 Multi-Status` (quick-xml, без DOM);
+  - защита владения: клиент управляет только ресурсами с префиксом
+    `rm-{source_id}-`;
+  - запрет redirects между origin; HTTPS по умолчанию;
+  - повторные попытки для `429`, `502`, `503`, `504` и сетевых ошибок;
+  - `401`/`403` → `NextcloudAuthentication` без повторов;
+  - mock-тесты на wiremock: PROPFIND Depth 0/1, PUT create/update, DELETE,
+    ETag conflict retry, аутентификация, 404, ownership guard.
 
-CalDAV-клиент, SQLite reconciliation, демон и упаковка ALT Linux будут добавляться
-следующими этапами.
+SQLite reconciliation, демон и упаковка ALT Linux будут добавляться следующими
+этапами.
 
 ## Проверка
 

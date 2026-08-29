@@ -35,6 +35,18 @@ pub enum Error {
         reason: &'static str,
         received: usize,
     },
+    #[error("nextcloud authentication failed")]
+    NextcloudAuthentication,
+    #[error("caldav request to {url} failed: {source}")]
+    CalDavRequest {
+        url: String,
+        #[source]
+        source: reqwest::Error,
+    },
+    #[error("caldav protocol error: {0}")]
+    CalDavProtocol(String),
+    #[error("caldav conflict: {0}")]
+    CalDavConflict(String),
     #[error("request timed out after {0:?}")]
     Timeout(Duration),
     #[error("invalid URL: {0}")]
