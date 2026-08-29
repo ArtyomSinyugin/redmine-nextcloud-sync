@@ -231,6 +231,11 @@ where
             .header(reqwest::header::ACCEPT, "application/json")
             .send()
             .await;
+        crate::telemetry::record_redmine(
+            result
+                .as_ref()
+                .is_ok_and(|response| response.status().is_success()),
+        );
 
         match result {
             Ok(response) => {

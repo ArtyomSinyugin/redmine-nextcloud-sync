@@ -141,6 +141,20 @@ pub fn global_metrics() -> &'static Metrics {
     METRICS.get_or_init(Metrics::default)
 }
 
+pub fn record_caldav(operation: &str, succeeded: bool) {
+    global_metrics()
+        .caldav_operations_total
+        .with_label_values(&[operation, if succeeded { "success" } else { "failure" }])
+        .inc();
+}
+
+pub fn record_redmine(succeeded: bool) {
+    global_metrics()
+        .redmine_requests_total
+        .with_label_values(&[if succeeded { "success" } else { "failure" }])
+        .inc();
+}
+
 /// Renders all registered collectors in the Prometheus text exposition format.
 ///
 /// # Errors

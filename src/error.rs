@@ -47,8 +47,8 @@ pub enum Error {
     CalDavConflict(String),
     #[error("generated calendar payload is invalid: {0}")]
     CalendarPayload(String),
-    #[error("service is shutting down")]
-    Shutdown,
+    #[error("service error: {0}")]
+    Service(String),
     #[error(transparent)]
     StateDatabase(#[from] StateError),
     #[error("invalid URL: {0}")]

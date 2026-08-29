@@ -133,6 +133,32 @@ impl Config {
         Ok(config)
     }
 
+    /// Enabled and disabled team members in the domain representation.
+    #[must_use]
+    pub fn team_members(&self) -> Vec<crate::domain::TeamMember> {
+        self.team
+            .members
+            .iter()
+            .map(|member| crate::domain::TeamMember {
+                redmine_user_id: member.redmine_user_id,
+                display_name: member.display_name.clone(),
+                enabled: member.enabled,
+            })
+            .collect()
+    }
+
+    /// Configured calendar color palette.
+    #[must_use]
+    pub fn color_palette(&self) -> crate::calendar::ColorPalette {
+        crate::calendar::ColorPalette {
+            free: self.colors.free.clone(),
+            low: self.colors.low.clone(),
+            normal: self.colors.normal.clone(),
+            high: self.colors.high.clone(),
+            overdue: self.colors.overdue.clone(),
+        }
+    }
+
     /// Validate configuration values that do not require host access.
     ///
     /// # Errors

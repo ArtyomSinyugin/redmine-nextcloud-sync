@@ -210,10 +210,9 @@ async fn apply_plan(
     let parallelism = caldav.max_parallel_requests();
     let mut creates = stream::iter(plan.creates)
         .map(|event| async move {
-            caldav
-                .create_resource(&event.name, &event.ics)
-                .await
-                .map(|etag| (event, etag))
+            let result = caldav.create_resource(&event.name, &event.ics).await;
+            crate::telemetry::record_caldav("create", result.is_ok());
+            result.map(|etag| (event, etag))
         })
         .buffer_unordered(parallelism);
     while let Some(result) = creates.next().await {
@@ -228,10 +227,9 @@ async fn apply_plan(
             .map(|etag| (event, etag))
     }))
     .map(|(event, etag)| async move {
-        caldav
-            .update_resource(&event.name, &etag, &event.ics)
-            .await
-            .map(|new_etag| (event, new_etag))
+        let result = caldav.update_resource(&event.name, &etag, &event.ics).await;
+        crate::telemetry::record_caldav("update", result.is_ok());
+        result.map(|new_etag| (event, new_etag))
     })
     .buffer_unordered(parallelism);
     while let Some(result) = updates.next().await {
@@ -263,10 +261,11 @@ async fn apply_plan(
                     }
                 }
             }
-            caldav
+            let result = caldav
                 .delete_resource(&deletion.name, &etag)
-                .await
-                .map(|()| Some(deletion))
+                .await;
+            crate::telemetry::record_caldav("delete", result.is_ok());
+            result.map(|()| Some(deletion))
         })
         .buffer_unordered(parallelism);
     while let Some(result) = deletes.next().await {

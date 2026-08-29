@@ -16,17 +16,9 @@ use crate::{
     nextcloud::caldav::CalDavClient,
     redmine::Client as RedmineClient,
     state::StateRepository,
-    sync::runner::{OwnedRunParams, run_sync_once},
+    sync::runner::{RunParams, run_sync_once},
     telemetry::global_metrics,
 };
-
-impl Runtime {
-    /// The configured IANA timezone name.
-    #[must_use]
-    pub fn timezone_name(&self) -> &str {
-        &self.timezone
-    }
-}
 
 /// Shared, `Send + Sync` configuration data for one service instance.
 pub struct Runtime {
@@ -41,7 +33,13 @@ pub struct Runtime {
     pub in_progress_status_ids: Vec<u64>,
     pub poll_interval: Duration,
     pub listen_address: String,
-    pub timezone: String,
+    pub timezone: chrono_tz::Tz,
+}
+
+enum Exit {
+    Signal,
+    Http(Error),
+    Poll(Error),
 }
 
 /// Builds clients and opens the state database for one service instance.
@@ -85,25 +83,6 @@ pub fn build_runtime(config: &Config) -> Result<Runtime, Error> {
         timeout,
         ca_file,
     )?;
-    let team = config
-        .team
-        .members
-        .iter()
-        .map(|member| TeamMember {
-            redmine_user_id: member.redmine_user_id,
-            display_name: member.display_name.clone(),
-            enabled: member.enabled,
-        })
-        .collect();
-
-    let colors = ColorPalette {
-        free: config.colors.free.clone(),
-        low: config.colors.low.clone(),
-        normal: config.colors.normal.clone(),
-        high: config.colors.high.clone(),
-        overdue: config.colors.overdue.clone(),
-    };
-
     let state = StateRepository::open(&config.service.state_path)?;
 
     Ok(Runtime {
@@ -111,14 +90,14 @@ pub fn build_runtime(config: &Config) -> Result<Runtime, Error> {
         caldav,
         state,
         readiness: Arc::new(ReadinessState::default()),
-        team,
-        colors,
+        team: config.team_members(),
+        colors: config.color_palette(),
         source_id: config.service.source_id.clone(),
         redmine_base_url: config.redmine.base_url.to_string(),
         in_progress_status_ids: config.redmine.in_progress_status_ids.clone(),
         poll_interval: Duration::from_secs(config.service.poll_interval_seconds),
         listen_address: config.service.listen_address.clone(),
-        timezone: config.service.timezone.to_string(),
+        timezone: config.service.timezone,
     })
 }
 
@@ -132,13 +111,7 @@ pub async fn sync_cycle(
     runtime: &Runtime,
     dtstamp: DateTime<Utc>,
 ) -> Result<crate::sync::runner::SyncOutcome, Error> {
-    let tz_name = runtime.timezone_name();
-    let tz: chrono_tz::Tz = tz_name.parse().map_err(|source| {
-        Error::Configuration(crate::config::ConfigError::Validation(format!(
-            "invalid timezone {tz_name}: {source}"
-        )))
-    })?;
-    let today = Utc::now().with_timezone(&tz).date_naive();
+    let today = dtstamp.with_timezone(&runtime.timezone).date_naive();
 
     let issues = runtime
         .redmine
@@ -146,34 +119,34 @@ pub async fn sync_cycle(
         .await
         .inspect_err(|error| {
             tracing::warn!(%error, "redmine snapshot failed; calendar state preserved");
-            global_metrics()
-                .redmine_requests_total
-                .with_label_values(&["failure"])
-                .inc();
         })?;
 
-    let params = OwnedRunParams {
-        source_id: runtime.source_id.clone(),
-        redmine_base_url: runtime.redmine_base_url.clone(),
-        issues,
-        team: runtime.team.clone(),
-        in_progress_status_ids: runtime.in_progress_status_ids.clone(),
+    let params = RunParams {
+        source_id: &runtime.source_id,
+        redmine_base_url: &runtime.redmine_base_url,
+        issues: &issues,
+        team: &runtime.team,
+        in_progress_status_ids: &runtime.in_progress_status_ids,
         today,
-        colors: runtime.colors.clone(),
+        colors: &runtime.colors,
         dry_run: false,
         dtstamp,
     };
 
-    let owned_params = params;
-    let result = run_sync_once(&owned_params.borrow(), &runtime.caldav, &runtime.state).await;
+    let result = run_sync_once(&params, &runtime.caldav, &runtime.state).await;
 
     match &result {
-        Ok(_) => {
-            global_metrics()
-                .runs_total
-                .with_label_values(&["success"])
-                .inc();
+        Ok(outcome) => {
+            let metrics = global_metrics();
+            metrics.runs_total.with_label_values(&["success"]).inc();
+            metrics
+                .last_success_timestamp_seconds
+                .set(dtstamp.timestamp());
             runtime.readiness.success(dtstamp.timestamp());
+            update_gauges(
+                &outcome.workload,
+                runtime.team.iter().filter(|member| member.enabled).count(),
+            );
         }
         Err(error) => {
             global_metrics()
@@ -184,19 +157,11 @@ pub async fn sync_cycle(
         }
     }
 
-    update_gauges(&owned_params);
     result
 }
 
-fn update_gauges(params: &OwnedRunParams) {
+fn update_gauges(snapshot: &crate::domain::WorkloadSnapshot, team_members: usize) {
     let metrics = global_metrics();
-    let snapshot = crate::domain::calculate_workload(
-        &params.issues,
-        &params.team,
-        &params.in_progress_status_ids,
-        params.today,
-    );
-
     let active_in_team = snapshot
         .members
         .iter()
@@ -210,7 +175,7 @@ fn update_gauges(params: &OwnedRunParams) {
 
     metrics
         .team_members
-        .set(i64::try_from(params.team.iter().filter(|m| m.enabled).count()).unwrap_or(0));
+        .set(i64::try_from(team_members).unwrap_or(0));
     metrics
         .active_issues
         .set(i64::try_from(active_in_team).unwrap_or(0));
@@ -230,6 +195,8 @@ fn update_gauges(params: &OwnedRunParams) {
         .issues_outside_team
         .set(i64::try_from(snapshot.diagnostics.issues_outside_team).unwrap_or(0));
 
+    metrics.member_active_issues.reset();
+    metrics.member_overdue_issues.reset();
     for member in &snapshot.members {
         let id = member.member.redmine_user_id.to_string();
         metrics
@@ -261,32 +228,68 @@ pub async fn run(config: &Config) -> Result<(), Error> {
     let listen_address = runtime.listen_address.clone();
     let readiness = runtime.readiness.clone();
     let max_age = http::readiness_max_age(config.service.poll_interval_seconds);
-    let http_task = tokio::spawn(http::serve(listen_address, readiness, max_age, cancel_rx));
+    let mut http_task = tokio::spawn(http::serve(
+        listen_address,
+        readiness,
+        max_age,
+        cancel_rx.clone(),
+    ));
+    let mut loop_task = tokio::spawn(poll_loop(runtime, cancel_rx));
 
-    let (loop_tx, loop_rx) = tokio::sync::watch::channel(false);
-    let loop_task = tokio::spawn(poll_loop(runtime, loop_rx));
-
-    wait_for_shutdown().await?;
-    tracing::info!("shutdown signal received; finishing in-flight work");
-    let _ = loop_tx.send(true);
-    // The current cycle finishes first (bounded by request timeouts).
-    let _ = tokio::time::timeout(Duration::from_secs(120), loop_task).await;
+    let exit = tokio::select! {
+        signal = wait_for_shutdown() => {
+            signal?;
+            tracing::info!("shutdown signal received; finishing in-flight work");
+            Exit::Signal
+        }
+        result = &mut http_task => Exit::Http(task_error("http server", result)),
+        result = &mut loop_task => Exit::Poll(match result {
+            Ok(()) => Error::Service("poll loop stopped unexpectedly".to_owned()),
+            Err(error) => Error::Service(format!("poll loop task failed: {error}")),
+        }),
+    };
     let _ = cancel_tx.send(true);
-    let _ = tokio::time::timeout(Duration::from_secs(5), http_task).await;
 
-    Ok(())
+    match exit {
+        Exit::Http(error) => {
+            let _ = tokio::time::timeout(Duration::from_secs(120), loop_task).await;
+            Err(error)
+        }
+        Exit::Poll(error) => {
+            let _ = tokio::time::timeout(Duration::from_secs(5), http_task).await;
+            Err(error)
+        }
+        Exit::Signal => tokio::time::timeout(Duration::from_secs(120), async {
+            let (poll, http) = tokio::join!(loop_task, http_task);
+            poll.map_err(|error| Error::Service(format!("poll loop task failed: {error}")))?;
+            task_result("http server", http)
+        })
+        .await
+        .map_err(|_| Error::Service("shutdown timed out".to_owned()))?,
+    }
+}
+
+fn task_error(name: &str, result: Result<Result<(), Error>, tokio::task::JoinError>) -> Error {
+    match result {
+        Ok(Err(error)) => error,
+        Ok(Ok(())) => Error::Service(format!("{name} stopped unexpectedly")),
+        Err(error) => Error::Service(format!("{name} task failed: {error}")),
+    }
+}
+
+fn task_result(
+    name: &str,
+    result: Result<Result<(), Error>, tokio::task::JoinError>,
+) -> Result<(), Error> {
+    result.map_err(|error| Error::Service(format!("{name} task failed: {error}")))?
 }
 
 /// Waits for SIGTERM/SIGINT (or, in embedded use, a cancellation token).
 async fn wait_for_shutdown() -> Result<(), Error> {
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        .map_err(|source| {
-            Error::CalDavProtocol(format!("cannot install SIGTERM handler: {source}"))
-        })?;
+        .map_err(|source| Error::Service(format!("cannot install SIGTERM handler: {source}")))?;
     let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
-        .map_err(|source| {
-            Error::CalDavProtocol(format!("cannot install SIGINT handler: {source}"))
-        })?;
+        .map_err(|source| Error::Service(format!("cannot install SIGINT handler: {source}")))?;
 
     tokio::select! {
         _ = sigterm.recv() => tracing::info!("received SIGTERM"),
@@ -301,18 +304,12 @@ async fn wait_for_shutdown() -> Result<(), Error> {
 /// random jitter; failed cycles back off exponentially up to five intervals.
 /// Returns when `cancel` is set (after the current cycle finishes).
 ///
-/// # Errors
-///
-/// Returns [`Error::Shutdown`] when the loop is cancelled.
-pub async fn poll_loop(
-    runtime: Arc<Runtime>,
-    mut cancel: tokio::sync::watch::Receiver<bool>,
-) -> Result<(), Error> {
+pub async fn poll_loop(runtime: Arc<Runtime>, mut cancel: tokio::sync::watch::Receiver<bool>) {
     let mut backoff = 0u32;
 
     loop {
         if *cancel.borrow_and_update() {
-            return Err(Error::Shutdown);
+            return;
         }
 
         let started = std::time::Instant::now();
@@ -357,7 +354,7 @@ pub async fn poll_loop(
             () = tokio::time::sleep(delay) => {}
             result = cancel.changed() => {
                 let _ = result;
-                return Err(Error::Shutdown);
+                return;
             }
         }
     }
