@@ -1,0 +1,14 @@
+.git
+.gitignore
+target
+chart
+charts
+packaging
+docs
+*.md
+.env
+.env.*
+config.toml
+state.sqlite*
+Dockerfile
+.dockerignore
