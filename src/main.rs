@@ -258,7 +258,7 @@ async fn check(app: &Application, write_test: bool) -> Result<()> {
         );
         let name = format!("rm-{}-check-test-{}.ics", app.source_id, check_id.simple());
         let ics = format!(
-            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//ALT Team//redmine-nextcloud-sync//RU\r\nBEGIN:VEVENT\r\nUID:{uid}\r\nDTSTAMP:20260101T000000Z\r\nDTSTART;VALUE=DATE:20260101\r\nDTEND;VALUE=DATE:20260102\r\nSUMMARY:redmine-nextcloud-sync write test\r\nTRANSP:TRANSPARENT\r\nX-SYNC-OWNER:redmine-nextcloud-sync\r\nX-REDMINE-SOURCE-ID:{}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//ALT Team//redmine-nextcloud-sync//RU\r\nBEGIN:VEVENT\r\nUID:{uid}\r\nSEQUENCE:0\r\nDTSTAMP:20260101T000000Z\r\nDTSTART;VALUE=DATE:20260101\r\nDTEND;VALUE=DATE:20260102\r\nSUMMARY:redmine-nextcloud-sync write test\r\nTRANSP:TRANSPARENT\r\nX-SYNC-OWNER:redmine-nextcloud-sync\r\nX-REDMINE-SOURCE-ID:{}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
             app.source_id
         );
         match caldav.create_resource(&name, &ics).await {

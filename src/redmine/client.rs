@@ -343,7 +343,13 @@ where
                     attempt += 1;
                     continue;
                 }
-                let body = response.text().await.unwrap_or_default();
+                let body = response
+                    .text()
+                    .await
+                    .map_err(|source| Error::RedmineRequest {
+                        url: url.to_string(),
+                        source,
+                    })?;
                 return Err(Error::RedmineUnexpectedStatus {
                     url: url.to_string(),
                     status: status.as_u16(),

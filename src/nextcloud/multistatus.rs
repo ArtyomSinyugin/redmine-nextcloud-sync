@@ -56,35 +56,61 @@ struct DavProperties {
 /// Returns an error for malformed XML or missing required response fields.
 pub fn parse_multistatus(xml: &str) -> Result<Vec<Resource>, String> {
     let document: MultiStatus = quick_xml::de::from_str(xml).map_err(|error| error.to_string())?;
-    Ok(document
+    document
         .responses
         .into_iter()
         .map(|response| {
-            let properties = response
+            let mut merged = DavProperties::default();
+            for propstat in response
                 .propstats
                 .into_iter()
-                .find(|propstat| is_success_status(&propstat.status))
-                .map(|propstat| propstat.prop)
-                .unwrap_or_default();
-            let etag = properties
+                .filter(|propstat| is_explicit_200(&propstat.status))
+            {
+                merge(&mut merged.getetag, propstat.prop.getetag, "getetag")?;
+                merge(
+                    &mut merged.getcontenttype,
+                    propstat.prop.getcontenttype,
+                    "getcontenttype",
+                )?;
+                merge(
+                    &mut merged.calendar_data,
+                    propstat.prop.calendar_data,
+                    "calendar-data",
+                )?;
+            }
+            let etag = merged
                 .getetag
                 .as_deref()
                 .map(EntityTag::parse)
                 .transpose()
-                .ok() // Empty tags are invalid; treat as absent.
-                .flatten();
-            Resource {
+                .map_err(|error| format!("invalid ETag for {}: {error}", response.href))?;
+            Ok(Resource {
                 href: response.href,
                 etag,
-                content_type: properties.getcontenttype,
-                calendar_data: properties.calendar_data,
-            }
+                content_type: merged.getcontenttype,
+                calendar_data: merged.calendar_data,
+            })
         })
-        .collect())
+        .collect()
 }
 
-fn is_success_status(status: &str) -> bool {
-    status.is_empty() || status.split_ascii_whitespace().nth(1) == Some("200")
+fn merge<T: Eq>(target: &mut Option<T>, incoming: Option<T>, name: &str) -> Result<(), String> {
+    let Some(incoming) = incoming else {
+        return Ok(());
+    };
+    match target {
+        Some(current) if *current != incoming => Err(format!("conflicting duplicate {name}")),
+        Some(_) => Ok(()),
+        None => {
+            *target = Some(incoming);
+            Ok(())
+        }
+    }
+}
+
+fn is_explicit_200(status: &str) -> bool {
+    let mut parts = status.split_ascii_whitespace();
+    parts.next().is_some_and(|http| http.starts_with("HTTP/")) && parts.next() == Some("200")
 }
 
 #[cfg(test)]
@@ -126,5 +152,36 @@ mod tests {
         let resources =
             parse_multistatus("<multistatus xmlns=\"DAV:\"></multistatus>").expect("valid XML");
         assert!(resources.is_empty());
+    }
+
+    #[test]
+    fn merges_all_explicitly_successful_propstats() {
+        let xml = r#"<multistatus xmlns="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">
+          <response><href>/a.ics</href>
+            <propstat><prop><getetag>"a"</getetag></prop><status>HTTP/1.1 200 OK</status></propstat>
+            <propstat><prop><c:calendar-data>BEGIN:VCALENDAR</c:calendar-data></prop><status>HTTP/2 200</status></propstat>
+            <propstat><prop><getcontenttype>ignored</getcontenttype></prop><status>HTTP/1.1 404 Not Found</status></propstat>
+          </response></multistatus>"#;
+        let resource = parse_multistatus(xml).expect("valid response").remove(0);
+        assert_eq!(resource.etag.as_ref().map(EntityTag::as_str), Some("\"a\""));
+        assert_eq!(resource.calendar_data.as_deref(), Some("BEGIN:VCALENDAR"));
+        assert_eq!(resource.content_type, None);
+    }
+
+    #[test]
+    fn rejects_invalid_etags_and_conflicting_properties() {
+        for xml in [
+            r#"<multistatus xmlns="DAV:"><response><href>/a</href><propstat><prop><getetag> </getetag></prop><status>HTTP/1.1 200 OK</status></propstat></response></multistatus>"#,
+            r#"<multistatus xmlns="DAV:"><response><href>/a</href><propstat><prop><getetag>"a"</getetag></prop><status>HTTP/1.1 200 OK</status></propstat><propstat><prop><getetag>"b"</getetag></prop><status>HTTP/1.1 200 OK</status></propstat></response></multistatus>"#,
+        ] {
+            assert!(parse_multistatus(xml).is_err(), "accepted {xml}");
+        }
+    }
+
+    #[test]
+    fn empty_or_malformed_status_is_not_successful() {
+        for status in ["", "200", "garbage"] {
+            assert!(!is_explicit_200(status));
+        }
     }
 }

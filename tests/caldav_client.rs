@@ -8,7 +8,7 @@ use redmine_nextcloud_sync::nextcloud::EntityTag;
 use wiremock::matchers::{header, method, path_regex};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-const OWNED_PAYLOAD: &str = "BEGIN:VCALENDAR\r\nX-REDMINE-SOURCE-ID:alt-orchestra\r\nX-SYNC-OWNER:redmine-nextcloud-sync\r\nEND:VCALENDAR\r\n";
+const OWNED_PAYLOAD: &str = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:rm-alt-orchestra-issue-381@redmine-nextcloud-sync\r\nSEQUENCE:0\r\nX-REDMINE-SOURCE-ID:alt-orchestra\r\nX-SYNC-OWNER:redmine-nextcloud-sync\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
 
 use support::{CALDAV_AUTH as AUTH, caldav_client as client};
 
@@ -275,7 +275,10 @@ async fn refuses_unmanaged_name_and_unowned_payload_without_network_access() {
     assert!(matches!(garbage, Err(Error::CalDavConflict(_))));
 
     let unowned = client
-        .create_resource("rm-alt-orchestra-issue-381.ics", "BEGIN:VCALENDAR")
+        .create_resource(
+            "rm-alt-orchestra-issue-381.ics",
+            "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:u\r\nSEQUENCE:0\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+        )
         .await;
     assert!(matches!(unowned, Err(Error::CalDavConflict(_))));
     assert!(!format!("{client:?}").contains("test-password"));
@@ -383,6 +386,61 @@ async fn delete_resource_retries_on_server_error() {
         .delete_resource("rm-alt-orchestra-issue-381.ics", &etag("\"etag\""))
         .await
         .expect("delete should succeed after one 502 retry");
+}
+
+#[tokio::test]
+async fn retry_after_header_is_used() {
+    let server = MockServer::start().await;
+    let path = "/remote.php/dav/calendars/redmine-sync/team/rm-alt-orchestra-issue-381.ics";
+    Mock::given(method("PUT"))
+        .and(path_regex(path))
+        .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "0"))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path_regex(path))
+        .respond_with(ResponseTemplate::new(204).insert_header("ETag", "\"new\""))
+        .mount(&server)
+        .await;
+
+    let started = std::time::Instant::now();
+    client(&server.uri())
+        .update_resource(
+            "rm-alt-orchestra-issue-381.ics",
+            &etag("\"old\""),
+            OWNED_PAYLOAD,
+        )
+        .await
+        .expect("retry succeeds");
+    assert!(started.elapsed() < std::time::Duration::from_millis(200));
+}
+
+#[tokio::test]
+async fn operation_specific_success_statuses_are_enforced() {
+    let report_server = MockServer::start().await;
+    Mock::given(method("REPORT"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&report_server)
+        .await;
+    assert!(matches!(
+        client(&report_server.uri()).list_resources().await,
+        Err(Error::CalDavProtocol(_))
+    ));
+
+    let delete_server = MockServer::start().await;
+    Mock::given(method("DELETE"))
+        .respond_with(ResponseTemplate::new(207))
+        .expect(1)
+        .mount(&delete_server)
+        .await;
+    assert!(matches!(
+        client(&delete_server.uri())
+            .delete_resource("rm-alt-orchestra-issue-381.ics", &etag("\"old\""))
+            .await,
+        Err(Error::CalDavProtocol(_))
+    ));
 }
 
 #[tokio::test]

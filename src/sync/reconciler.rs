@@ -72,7 +72,7 @@ pub fn reconcile(
         let identity = parse_identity(resource.calendar_data.as_deref().unwrap_or_default())
             .map_err(Error::CalendarPayload)?;
         let expected_uid = managed.uid();
-        let owned = identity.uid.as_deref() == Some(expected_uid.as_str())
+        let owned = identity.uid == expected_uid
             && identity.owner.as_deref() == Some("redmine-nextcloud-sync")
             && identity.source_id.as_deref() == Some(source_id);
         let live_etag = resource
@@ -91,7 +91,7 @@ pub fn reconcile(
                     owned,
                     state_hash: None,
                     state_etag: None,
-                    sequence: identity.sequence,
+                    sequence: Some(identity.sequence),
                     live_etag,
                 },
             )
@@ -465,7 +465,7 @@ mod tests {
     /// A payload carrying the service's UID and both ownership markers.
     fn owned_payload(uid: &str) -> String {
         format!(
-            "BEGIN:VCALENDAR\r\nUID:{uid}\r\nSEQUENCE:1\r\nX-SYNC-OWNER:redmine-nextcloud-sync\r\nX-REDMINE-SOURCE-ID:{SOURCE}\r\nEND:VCALENDAR"
+            "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:{uid}\r\nSEQUENCE:1\r\nX-SYNC-OWNER:redmine-nextcloud-sync\r\nX-REDMINE-SOURCE-ID:{SOURCE}\r\nEND:VEVENT\r\nEND:VCALENDAR"
         )
     }
 
@@ -478,7 +478,7 @@ mod tests {
             href: "/remote.php/dav/calendars/x/team/rm-alt-orchestra-issue-381.ics".into(),
             etag: test_etag("live"),
             content_type: None,
-            calendar_data: Some("BEGIN:VCALENDAR\r\nUID:rm-alt-orchestra-issue-381@redmine-nextcloud-sync\r\nEND:VCALENDAR".into()),
+            calendar_data: Some("BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:rm-alt-orchestra-issue-381@redmine-nextcloud-sync\r\nSEQUENCE:0\r\nEND:VEVENT\r\nEND:VCALENDAR".into()),
         }];
         let result = reconcile(SOURCE, desired, &current, &[], test_dtstamp());
         assert!(

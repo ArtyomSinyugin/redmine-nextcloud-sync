@@ -34,6 +34,25 @@ enum RequestOutcome {
     ProtocolError(String),
 }
 
+#[derive(Clone, Copy, Debug)]
+enum DavOperation {
+    Propfind,
+    CalendarQuery,
+    Create,
+    Update,
+    Delete,
+}
+
+impl DavOperation {
+    fn accepts(self, status: reqwest::StatusCode) -> bool {
+        match self {
+            Self::Propfind | Self::CalendarQuery => status.as_u16() == 207,
+            Self::Create | Self::Update => matches!(status.as_u16(), 201 | 204),
+            Self::Delete => matches!(status.as_u16(), 200 | 204),
+        }
+    }
+}
+
 /// Maximum number of attempts per CalDAV request (initial try + retries).
 const MAX_ATTEMPTS: u32 = 4;
 
@@ -182,7 +201,7 @@ impl CalDavClient {
     pub async fn list_resources(&self) -> Result<Vec<super::multistatus::Resource>, Error> {
         let url = self.inner.calendar_url.clone();
         let outcome = self
-            .send_with_retries(&url, || {
+            .send_with_retries(DavOperation::CalendarQuery, &url, || {
                 self.request(
                     reqwest::Method::from_bytes(b"REPORT").expect("valid method"),
                     url.clone(),
@@ -222,7 +241,7 @@ impl CalDavClient {
         self.ensure_owned_payload(payload)?;
         let url = self.resource_url(name)?;
         let outcome = self
-            .send_with_retries(&url, || {
+            .send_with_retries(DavOperation::Create, &url, || {
                 self.request(Method::PUT, url.clone())
                     .header("Content-Type", "text/calendar; charset=utf-8")
                     .header("If-None-Match", "*")
@@ -264,7 +283,7 @@ impl CalDavClient {
 
         for _ in 0..2 {
             let outcome = self
-                .send_with_retries(&url, || {
+                .send_with_retries(DavOperation::Update, &url, || {
                     self.request(Method::PUT, url.clone())
                         .header("Content-Type", "text/calendar; charset=utf-8")
                         .header("If-Match", current_etag.as_str())
@@ -315,7 +334,7 @@ impl CalDavClient {
 
         for _ in 0..2 {
             let outcome = self
-                .send_with_retries(&url, || {
+                .send_with_retries(DavOperation::Delete, &url, || {
                     self.request(Method::DELETE, url.clone())
                         .header("If-Match", current_etag.as_str())
                 })
@@ -358,7 +377,7 @@ impl CalDavClient {
     async fn fetch_etag(&self, name: &str) -> Result<EntityTag, Error> {
         let url = self.resource_url(name)?;
         let outcome = self
-            .send_with_retries(&url, || {
+            .send_with_retries(DavOperation::Propfind, &url, || {
                 self.request(propfind_method(), url.clone())
                     .header("Depth", "0")
                     .header("Content-Type", "application/xml; charset=utf-8")
@@ -368,7 +387,13 @@ impl CalDavClient {
 
         match outcome {
             RequestOutcome::Success(response) => {
-                let xml = response.text().await.unwrap_or_default();
+                let xml = response
+                    .text()
+                    .await
+                    .map_err(|source| Error::CalDavRequest {
+                        url: url.to_string(),
+                        source,
+                    })?;
                 let resources = parse_multistatus(&xml).map_err(Error::CalDavProtocol)?;
                 match resources.into_iter().next().and_then(|r| r.etag) {
                     Some(etag) => Ok(etag),
@@ -390,7 +415,7 @@ impl CalDavClient {
     async fn propfind(&self) -> Result<String, Error> {
         let url = self.inner.calendar_url.clone();
         let outcome = self
-            .send_with_retries(&url, || {
+            .send_with_retries(DavOperation::Propfind, &url, || {
                 self.request(propfind_method(), url.clone())
                     .header("Depth", "0")
                     .header("Content-Type", "application/xml; charset=utf-8")
@@ -458,6 +483,7 @@ impl CalDavClient {
     /// [`RequestOutcome::Conflict`]; other statuses become protocol errors.
     async fn send_with_retries(
         &self,
+        operation: DavOperation,
         url: &Url,
         build: impl Fn() -> RequestBuilder + Copy,
     ) -> Result<RequestOutcome, Error> {
@@ -470,7 +496,7 @@ impl CalDavClient {
             match result {
                 Ok(response) => {
                     let status = response.status();
-                    if matches!(status.as_u16(), 200 | 201 | 204 | 207) {
+                    if operation.accepts(status) {
                         return Ok(RequestOutcome::Success(response));
                     }
                     if matches!(status.as_u16(), 401 | 403) {
@@ -480,7 +506,14 @@ impl CalDavClient {
                     if matches!(status.as_u16(), 409 | 412) {
                         return Ok(RequestOutcome::Conflict(status));
                     }
-                    let body = response.text().await.unwrap_or_default();
+                    let headers = response.headers().clone();
+                    let body = response
+                        .text()
+                        .await
+                        .map_err(|source| Error::CalDavRequest {
+                            url: url.to_string(),
+                            source,
+                        })?;
                     let detail = format!(
                         "status {} ({})",
                         status.as_u16(),
@@ -488,7 +521,7 @@ impl CalDavClient {
                     );
                     if is_retryable_status(status) && attempt < MAX_ATTEMPTS {
                         tracing::warn!(%url, %status, attempt, "caldav returned a retryable status");
-                        sleep_before_retry(attempt, &reqwest::header::HeaderMap::new()).await;
+                        sleep_before_retry(attempt, &headers).await;
                         attempt += 1;
                         continue;
                     }
@@ -545,4 +578,22 @@ impl CalDavClient {
 /// PROPFIND is not a standard HTTP method constant in the `http` crate.
 fn propfind_method() -> reqwest::Method {
     reqwest::Method::from_bytes(b"PROPFIND").expect("PROPFIND is a valid method token")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_success_status_per_operation() {
+        use reqwest::StatusCode as S;
+        assert!(DavOperation::Propfind.accepts(S::MULTI_STATUS));
+        assert!(!DavOperation::Propfind.accepts(S::OK));
+        assert!(DavOperation::CalendarQuery.accepts(S::MULTI_STATUS));
+        assert!(!DavOperation::CalendarQuery.accepts(S::OK));
+        assert!(DavOperation::Create.accepts(S::CREATED));
+        assert!(DavOperation::Update.accepts(S::NO_CONTENT));
+        assert!(DavOperation::Delete.accepts(S::OK));
+        assert!(!DavOperation::Delete.accepts(S::MULTI_STATUS));
+    }
 }
