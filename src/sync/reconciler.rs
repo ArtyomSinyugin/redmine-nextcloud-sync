@@ -3,7 +3,7 @@
 
 //! Compares desired calendar objects against the current state to derive a plan.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use crate::{
     error::Error, nextcloud::multistatus::Resource, state::ManagedObject,
@@ -12,16 +12,18 @@ use crate::{
 
 use super::planner::{DesiredEvent, PlannedDelete, SyncPlan};
 
-struct CurrentObject {
+/// A remote (live) object merged with its SQLite metadata. Owned by the single
+/// mutable map that reconciliation consumes in one pass.
+struct RemoteObject {
     kind: String,
     object_id: String,
     /// The iCalendar UID parsed from the live `calendar-data`.
     uid: Option<String>,
     /// Whether the live payload carries both ownership markers.
     owned: bool,
-    /// The payload hash stored in SQLite, if a state row exists.
+    /// The stored payload hash (SQLite), if a state row exists.
     state_hash: Option<String>,
-    /// The ETag stored in SQLite, if a state row exists.
+    /// The stored ETag (SQLite), if a state row exists.
     state_etag: Option<crate::nextcloud::EntityTag>,
     sequence: u32,
     live_etag: Option<crate::nextcloud::EntityTag>,
@@ -60,12 +62,8 @@ pub fn reconcile(
     state: &[ManagedObject],
     dtstamp: chrono::DateTime<chrono::Utc>,
 ) -> Result<SyncPlan, Error> {
-    let state_by_name: HashMap<&str, &ManagedObject> = state
-        .iter()
-        .filter(|row| row.source_id == source_id)
-        .map(|row| (resource_name_from_href(&row.href), row))
-        .collect();
-    let mut current_by_name: HashMap<String, CurrentObject> = HashMap::new();
+    // Single mutable remote map: live objects merged with SQLite metadata.
+    let mut remote: HashMap<String, RemoteObject> = HashMap::with_capacity(current.len());
     for resource in current {
         let name = resource_name_from_href(&resource.href);
         // Strict full-name parse: trailing garbage or another source id is never
@@ -73,53 +71,70 @@ pub fn reconcile(
         let Ok(managed) = ManagedResourceName::parse(source_id, name) else {
             continue;
         };
-        let row = state_by_name.get(name).copied();
         let payload = resource.calendar_data.as_deref().unwrap_or_default();
-        current_by_name.insert(
+        remote.insert(
             name.to_owned(),
-            CurrentObject {
+            RemoteObject {
                 kind: managed.kind().as_str().to_owned(),
                 object_id: managed.object_id().to_owned(),
                 uid: parse_uid(payload),
                 owned: is_owned_payload(payload, source_id),
-                state_hash: row.map(|row| row.payload_hash.clone()),
-                state_etag: row.and_then(|row| row.etag.clone()),
-                sequence: row.map_or(0, |row| row.sequence),
+                state_hash: None,
+                state_etag: None,
+                sequence: 0,
                 live_etag: resource.etag.clone(),
             },
         );
     }
 
-    let desired_names: HashSet<String> = desired.iter().map(|event| event.name.clone()).collect();
     let mut plan = SyncPlan::default();
 
-    // Creates and updates.
+    // Merge SQLite rows into the same map (one pass over state). Rows whose
+    // resource is absent from the live calendar are stale metadata, never a
+    // deletion request: they are recorded for cleanup only.
+    for row in state.iter().filter(|row| row.source_id == source_id) {
+        let name = resource_name_from_href(&row.href);
+        if let Some(entry) = remote.get_mut(name) {
+            entry.state_hash = Some(row.payload_hash.clone());
+            entry.state_etag.clone_from(&row.etag);
+            entry.sequence = row.sequence;
+        } else {
+            plan.orphaned_state.push(PlannedDelete {
+                kind: row.object_kind.clone(),
+                object_id: row.object_id.clone(),
+                name: name.to_owned(),
+            });
+        }
+    }
+
+    // One pass over the desired set: each object is consumed from the map.
     for mut event in desired {
-        match current_by_name.get(&event.name) {
+        match remote.remove(&event.name) {
             None => {
                 render_desired(&mut event, dtstamp)?;
                 plan.creates.push(event);
             }
-            Some(current) => {
+            Some(remote_object) => {
                 // Ownership must be provable from the live object: canonical
                 // name + expected UID + both ownership markers.
-                let owned = current.uid.as_deref() == Some(event.uid.as_str()) && current.owned;
+                let owned =
+                    remote_object.uid.as_deref() == Some(event.uid.as_str()) && remote_object.owned;
                 if !owned {
                     return Err(Error::OwnershipConflict {
                         name: event.name.clone(),
                     });
                 }
-                let hash_matches = current
+                let hash_matches = remote_object
                     .state_hash
                     .as_deref()
                     .is_some_and(|stored| *stored == event.payload_hash);
                 // No reliable state row: the object is re-adopted (update).
-                let etag_matches = match (&current.live_etag, current.state_etag.as_ref()) {
+                let etag_matches = match (&remote_object.live_etag, &remote_object.state_etag) {
                     (Some(live), Some(stored)) => live == stored,
                     _ => false,
                 };
                 if !(hash_matches && etag_matches) {
-                    event.sequence = current.sequence.saturating_add(1);
+                    event.sequence = remote_object.sequence.saturating_add(1);
                     render_desired(&mut event, dtstamp)?;
                     plan.updates.push(event);
                 }
@@ -127,27 +142,14 @@ pub fn reconcile(
         }
     }
 
-    // Deletes: only objects observed in the live calendar that are not desired.
-    for (name, current) in &current_by_name {
-        if !desired_names.contains(name) {
-            plan.deletes.push(PlannedDelete {
-                kind: current.kind.clone(),
-                object_id: current.object_id.clone(),
-                name: name.clone(),
-            });
-        }
+    // Whatever remains in the map is stale: live objects that are no longer desired.
+    for (name, remote_object) in remote {
+        plan.deletes.push(PlannedDelete {
+            kind: remote_object.kind,
+            object_id: remote_object.object_id,
+            name,
+        });
     }
-
-    let live_names: HashSet<&str> = current_by_name.keys().map(String::as_str).collect();
-    plan.orphaned_state = state_by_name
-        .into_iter()
-        .filter(|(name, _)| !live_names.contains(name))
-        .map(|(name, row)| PlannedDelete {
-            kind: row.object_kind.clone(),
-            object_id: row.object_id.clone(),
-            name: name.to_owned(),
-        })
-        .collect();
 
     Ok(plan)
 }
