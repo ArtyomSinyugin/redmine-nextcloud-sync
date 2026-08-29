@@ -12,7 +12,7 @@ use crate::{
     domain::{Issue, TeamMember, WorkloadSnapshot, calculate_workload},
     error::Error,
     nextcloud::{caldav::CalDavClient, entity_tag::EntityTag},
-    state::{ManagedObject, RunCounters, StateRepository},
+    state::{ManagedObject, RunCounters, RunRecord, StateRepository},
 };
 
 use super::{
@@ -95,42 +95,21 @@ pub async fn run_sync_once(
     state: &StateRepository,
 ) -> Result<SyncOutcome, Error> {
     if params.dry_run {
-        return reconcile_once(params, caldav, state).await;
+        // Dry runs compute the plan only: no run row, no object changes.
+        return reconcile_once(params, caldav, state, None).await;
     }
 
-    let run_id = Uuid::new_v4().to_string();
-    let started_at = now_rfc3339();
-    state.start_run(&run_id, &started_at)?;
-
-    let result = reconcile_once(params, caldav, state).await;
-
-    match &result {
-        Ok(outcome) => {
-            let counters = RunCounters {
-                fetched_issues: i64::try_from(outcome.fetched_issues).ok(),
-                created_objects: i64::try_from(outcome.created).ok(),
-                updated_objects: i64::try_from(outcome.updated).ok(),
-                deleted_objects: i64::try_from(outcome.deleted).ok(),
-            };
-            state.finish_run(&run_id, "success", counters, None)?;
-        }
-        Err(error) => {
-            let _ = state.finish_run(
-                &run_id,
-                "failure",
-                RunCounters::default(),
-                Some(&error.to_string()),
-            );
-        }
-    }
-
-    result
+    // A run is opened lazily inside the final state transaction: on failure
+    // there is no row to close and no partial object changes to roll back.
+    let run = Some((Uuid::new_v4().to_string(), now_rfc3339()));
+    reconcile_once(params, caldav, state, run).await
 }
 
 async fn reconcile_once(
     params: &RunParams<'_>,
     caldav: &CalDavClient,
     state: &StateRepository,
+    run: Option<(String, String)>,
 ) -> Result<SyncOutcome, Error> {
     let workload = calculate_workload(
         params.issues,
@@ -174,20 +153,44 @@ async fn reconcile_once(
             workload,
         })
     } else {
-        apply_plan(params, caldav, state, plan, &current, &state_rows, workload).await
+        apply_plan(ApplyPlan {
+            params,
+            caldav,
+            state,
+            plan,
+            current: &current,
+            state_rows: &state_rows,
+            workload,
+            run,
+        })
+        .await
     }
 }
 
-/// Applies the reconciliation plan to CalDAV and SQLite.
-async fn apply_plan(
-    params: &RunParams<'_>,
-    caldav: &CalDavClient,
-    state: &StateRepository,
+/// The inputs for applying one reconciliation plan to CalDAV and SQLite.
+struct ApplyPlan<'a> {
+    params: &'a RunParams<'a>,
+    caldav: &'a CalDavClient,
+    state: &'a StateRepository,
     plan: super::planner::SyncPlan,
-    current: &[crate::nextcloud::multistatus::Resource],
-    state_rows: &[ManagedObject],
+    current: &'a [crate::nextcloud::multistatus::Resource],
+    state_rows: &'a [ManagedObject],
     workload: WorkloadSnapshot,
-) -> Result<SyncOutcome, Error> {
+    run: Option<(String, String)>,
+}
+
+/// Applies the reconciliation plan to CalDAV and SQLite.
+async fn apply_plan(inputs: ApplyPlan<'_>) -> Result<SyncOutcome, Error> {
+    let ApplyPlan {
+        params,
+        caldav,
+        state,
+        plan,
+        current,
+        state_rows,
+        workload,
+        run,
+    } = inputs;
     let mut outcome = SyncOutcome {
         fetched_issues: params.issues.len(),
         created: 0,
@@ -198,24 +201,23 @@ async fn apply_plan(
     // Every update/delete in the plan refers to a resource observed in the live
     // listing; a missing ETag is an error, never a silent skip.
     let etags = index_etags(current)?;
-    for orphan in &plan.orphaned_state {
-        state.delete_managed(params.source_id, &orphan.kind, &orphan.object_id)?;
-    }
+    let mut deletes: Vec<(String, String, String)> = plan
+        .orphaned_state
+        .iter()
+        .map(|orphan| {
+            (
+                params.source_id.to_owned(),
+                orphan.kind.clone(),
+                orphan.object_id.clone(),
+            )
+        })
+        .collect();
     let parallelism = caldav.max_parallel_requests();
     // All successful remote operations are accumulated and persisted in ONE
     // state transaction at the end (crash-consistent batch).
     let mut upserts: Vec<crate::state::ManagedObject> = Vec::new();
-    let mut deletes: Vec<(String, String, String)> = Vec::new();
 
-    let mut creates = stream::iter(plan.creates)
-        .map(|event| async move {
-            let result = caldav.create_resource(&event.name, &event.ics).await;
-            crate::telemetry::record_caldav("create", result.is_ok());
-            result.map(|etag| (event, etag))
-        })
-        .buffer_unordered(parallelism);
-    while let Some(result) = creates.next().await {
-        let (event, etag) = result?;
+    for (event, etag) in apply_creates(caldav, plan.creates, parallelism).await? {
         upserts.push(managed_object(params.source_id, &event, etag));
         outcome.created += 1;
     }
@@ -223,12 +225,72 @@ async fn apply_plan(
         .iter()
         .map(|row| (row.object_kind.clone(), row.object_id.clone()))
         .collect();
-    let mut updates = stream::iter(plan.updates)
+    for (event, etag) in
+        apply_updates(caldav, plan.updates, &etags, &state_keys, parallelism).await?
+    {
+        upserts.push(managed_object(params.source_id, &event, etag));
+        outcome.updated += 1;
+    }
+    for deletion in apply_deletes(caldav, plan.deletes, &etags, parallelism).await? {
+        deletes.push((
+            params.source_id.to_owned(),
+            deletion.kind,
+            deletion.object_id,
+        ));
+        outcome.deleted += 1;
+    }
+
+    // One transaction for every state change of the cycle, including the
+    // journal row: objects and their run record commit together or not at all.
+    let record = run.map(|(run_id, started_at)| RunRecord {
+        run_id,
+        started_at,
+        counters: RunCounters {
+            fetched_issues: i64::try_from(outcome.fetched_issues).ok(),
+            created_objects: i64::try_from(outcome.created).ok(),
+            updated_objects: i64::try_from(outcome.updated).ok(),
+            deleted_objects: i64::try_from(outcome.deleted).ok(),
+        },
+    });
+    state.apply_batch(&upserts, &deletes, record)?;
+    Ok(outcome)
+}
+
+/// Creates every planned object with bounded concurrency.
+async fn apply_creates(
+    caldav: &CalDavClient,
+    creates: Vec<DesiredEvent>,
+    parallelism: usize,
+) -> Result<Vec<(DesiredEvent, EntityTag)>, Error> {
+    let mut upserts = Vec::new();
+    let mut pending = stream::iter(creates)
+        .map(|event| async move {
+            let result = caldav.create_resource(&event.name, &event.ics).await;
+            crate::telemetry::record_caldav("create", result.is_ok());
+            result.map(|etag| (event, etag))
+        })
+        .buffer_unordered(parallelism);
+    while let Some(result) = pending.next().await {
+        upserts.push(result?);
+    }
+    Ok(upserts)
+}
+
+/// Updates every planned object with bounded concurrency, verifying ownership
+/// from the live payload when no SQLite row confirms it.
+async fn apply_updates(
+    caldav: &CalDavClient,
+    updates: Vec<DesiredEvent>,
+    etags: &std::collections::HashMap<String, EntityTag>,
+    state_keys: &std::collections::HashSet<(String, String)>,
+    parallelism: usize,
+) -> Result<Vec<(DesiredEvent, EntityTag)>, Error> {
+    let mut upserts = Vec::new();
+    let mut pending = stream::iter(updates)
         .map(|event| {
-            let etag = live_etag(&etags, &event.name)?;
+            let etag = live_etag(etags, &event.name)?;
             let confirmed = state_keys
-                .iter()
-                .any(|(kind, id)| kind == &event.kind && id == &event.object_id);
+                .contains(&(event.kind.clone(), event.object_id.clone()));
             Ok::<_, Error>((event, etag, confirmed))
         })
         .map(|item| async move {
@@ -253,14 +315,24 @@ async fn apply_plan(
             result.map(|new_etag| (event, new_etag))
         })
         .buffer_unordered(parallelism);
-    while let Some(result) = updates.next().await {
-        let (event, etag) = result?;
-        upserts.push(managed_object(params.source_id, &event, etag));
-        outcome.updated += 1;
+    while let Some(result) = pending.next().await {
+        upserts.push(result?);
     }
-    let mut delete_ops = stream::iter(plan.deletes)
+    Ok(upserts)
+}
+
+/// Deletes every planned object with bounded concurrency. The live payload must
+/// carry both ownership markers before any DELETE; unowned objects are skipped.
+async fn apply_deletes(
+    caldav: &CalDavClient,
+    deletes: Vec<PlannedDelete>,
+    etags: &std::collections::HashMap<String, EntityTag>,
+    parallelism: usize,
+) -> Result<Vec<PlannedDelete>, Error> {
+    let mut removed = Vec::new();
+    let mut pending = stream::iter(deletes)
         .map(|deletion| {
-            let etag = live_etag(&etags, &deletion.name)?;
+            let etag = live_etag(etags, &deletion.name)?;
             Ok::<_, Error>((deletion, etag))
         })
         .map(|item| async move {
@@ -283,19 +355,12 @@ async fn apply_plan(
             result.map(|()| Some(deletion))
         })
         .buffer_unordered(parallelism);
-    while let Some(result) = delete_ops.next().await {
-        if let Some(PlannedDelete {
-            kind, object_id, ..
-        }) = result?
-        {
-            deletes.push((params.source_id.to_owned(), kind, object_id));
-            outcome.deleted += 1;
+    while let Some(result) = pending.next().await {
+        if let Some(deletion) = result? {
+            removed.push(deletion);
         }
     }
-
-    // One transaction for every state change of this cycle.
-    state.apply_batch(&upserts, &deletes)?;
-    Ok(outcome)
+    Ok(removed)
 }
 
 fn index_etags(

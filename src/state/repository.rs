@@ -31,6 +31,14 @@ pub struct RunCounters {
     pub deleted_objects: Option<i64>,
 }
 
+/// A successful sync run recorded together with the object changes it caused.
+#[derive(Debug, Clone)]
+pub struct RunRecord {
+    pub run_id: String,
+    pub started_at: String,
+    pub counters: RunCounters,
+}
+
 /// Typed errors for the state layer.
 #[derive(Debug, thiserror::Error)]
 pub enum StateError {
@@ -236,9 +244,25 @@ impl StateRepository {
         &self,
         upserts: &[ManagedObject],
         deletes: &[(String, String, String)],
+        run: Option<RunRecord>,
     ) -> Result<(), StateError> {
         let mut connection = self.lock()?;
         let transaction = connection.transaction()?;
+
+        if let Some(record) = run {
+            transaction.execute(
+                "INSERT INTO sync_runs (run_id, started_at, status, finished_at, fetched_issues, created_objects, updated_objects, deleted_objects)
+                 VALUES (?1, ?2, 'success', datetime('now'), ?3, ?4, ?5, ?6)",
+                params![
+                    record.run_id,
+                    record.started_at,
+                    record.counters.fetched_issues,
+                    record.counters.created_objects,
+                    record.counters.updated_objects,
+                    record.counters.deleted_objects,
+                ],
+            )?;
+        }
 
         {
             let mut upsert_statement = transaction.prepare(
@@ -279,48 +303,6 @@ impl StateRepository {
         }
 
         transaction.commit()?;
-        Ok(())
-    }
-
-    /// Inserts a new sync run row in the `running` state.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`StateError::Sqlite`] when the statement fails.
-    pub fn start_run(&self, run_id: &str, started_at: &str) -> Result<(), StateError> {
-        let connection = self.lock()?;
-        connection.execute(
-            "INSERT INTO sync_runs (run_id, started_at, status) VALUES (?1, ?2, 'running')",
-            params![run_id, started_at],
-        )?;
-        Ok(())
-    }
-
-    /// Marks a run as finished with the given counters and optional error.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`StateError::Sqlite`] when the statement fails.
-    pub fn finish_run(
-        &self,
-        run_id: &str,
-        status: &str,
-        counters: RunCounters,
-        error_message: Option<&str>,
-    ) -> Result<(), StateError> {
-        let connection = self.lock()?;
-        connection.execute(
-            r"UPDATE sync_runs SET finished_at = datetime('now'), status = ?2, fetched_issues = ?3, created_objects = ?4, updated_objects = ?5, deleted_objects = ?6, error_message = ?7 WHERE run_id = ?1;",
-            params![
-                run_id,
-                status,
-                counters.fetched_issues,
-                counters.created_objects,
-                counters.updated_objects,
-                counters.deleted_objects,
-                error_message,
-            ],
-        )?;
         Ok(())
     }
 
@@ -393,6 +375,16 @@ mod tests {
         repo.upsert_managed(&object("task", "999", "stale"))
             .expect("seed");
 
+        let run = RunRecord {
+            run_id: "run-1".to_owned(),
+            started_at: "2026-07-13T09:00:00Z".to_owned(),
+            counters: RunCounters {
+                fetched_issues: Some(5),
+                created_objects: Some(2),
+                updated_objects: None,
+                deleted_objects: Some(1),
+            },
+        };
         repo.apply_batch(
             &[
                 object("task", "381", "hash-a"),
@@ -403,6 +395,7 @@ mod tests {
                 "task".to_owned(),
                 "999".to_owned(),
             )],
+            Some(run),
         )
         .expect("batch must apply");
 
@@ -414,6 +407,18 @@ mod tests {
             !rows.iter().any(|r| r.object_id == "999"),
             "deleted object is gone"
         );
+
+        // The run journal row commits in the same transaction as the objects.
+        let runs: i64 = repo
+            .lock()
+            .expect("lock")
+            .query_row(
+                "SELECT count(*) FROM sync_runs WHERE run_id = 'run-1' AND status = 'success'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("count runs");
+        assert_eq!(runs, 1);
     }
 
     #[test]

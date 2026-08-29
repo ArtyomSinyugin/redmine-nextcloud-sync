@@ -11,4 +11,4 @@
 mod migrations;
 mod repository;
 
-pub use repository::{ManagedObject, RunCounters, StateError, StateRepository};
+pub use repository::{ManagedObject, RunCounters, RunRecord, StateError, StateRepository};

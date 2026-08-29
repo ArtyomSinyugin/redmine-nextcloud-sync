@@ -121,10 +121,7 @@ pub async fn sync_cycle(
                 .last_success_timestamp_seconds
                 .set(dtstamp.timestamp());
             runtime.readiness.success(dtstamp.timestamp());
-            update_gauges(
-                &outcome.workload,
-                runtime.team.iter().filter(|member| member.enabled).count(),
-            );
+            update_gauges(&outcome.workload, &runtime.team);
         }
         Err(error) => {
             global_metrics()
@@ -140,7 +137,7 @@ pub async fn sync_cycle(
     result
 }
 
-fn update_gauges(snapshot: &crate::domain::WorkloadSnapshot, team_members: usize) {
+fn update_gauges(snapshot: &crate::domain::WorkloadSnapshot, team: &[TeamMember]) {
     let metrics = global_metrics();
     let active_in_team = snapshot
         .members
@@ -155,7 +152,7 @@ fn update_gauges(snapshot: &crate::domain::WorkloadSnapshot, team_members: usize
 
     metrics
         .team_members
-        .set(i64::try_from(team_members).unwrap_or(0));
+        .set(i64::try_from(team.iter().filter(|member| member.enabled).count()).unwrap_or(0));
     metrics
         .active_issues
         .set(i64::try_from(active_in_team).unwrap_or(0));
@@ -175,20 +172,35 @@ fn update_gauges(snapshot: &crate::domain::WorkloadSnapshot, team_members: usize
         .issues_outside_team
         .set(i64::try_from(snapshot.diagnostics.issues_outside_team).unwrap_or(0));
 
-    // prometheus-client has no per-family reset; members that disappear from
-    // the snapshot keep their last value, which is acceptable for gauges.
-    for member in &snapshot.members {
-        let id = member.member.redmine_user_id.to_string();
+    // prometheus-client has no per-family reset, so members that disappeared
+    // from the configuration are explicitly zeroed instead of keeping a stale
+    // value; present members are set to their current load.
+    let loads: std::collections::HashMap<u64, (usize, usize)> = snapshot
+        .members
+        .iter()
+        .map(|member| {
+            (
+                member.member.redmine_user_id,
+                (member.active_issue_ids.len(), member.overdue_issue_count),
+            )
+        })
+        .collect();
+    for member in team.iter().filter(|member| member.enabled) {
+        let id = member.redmine_user_id.to_string();
+        let (active, overdue) = loads
+            .get(&member.redmine_user_id)
+            .copied()
+            .unwrap_or((0, 0));
         metrics
             .member_active_issues
             .get_or_create(&crate::telemetry::MemberKey {
                 member_id: id.clone(),
             })
-            .set(i64::try_from(member.active_issue_ids.len()).unwrap_or(0));
+            .set(i64::try_from(active).unwrap_or(0));
         metrics
             .member_overdue_issues
             .get_or_create(&crate::telemetry::MemberKey { member_id: id })
-            .set(i64::try_from(member.overdue_issue_count).unwrap_or(0));
+            .set(i64::try_from(overdue).unwrap_or(0));
     }
 }
 
