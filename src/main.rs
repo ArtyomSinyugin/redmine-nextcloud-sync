@@ -11,8 +11,8 @@ use redmine_nextcloud_sync::{
     daemon,
     nextcloud::caldav::CalDavClient,
     redmine::Client as RedmineClient,
-    state::StateRepository,
-    sync::runner::{RunParams, run_sync_once},
+    state::{ManagedObject, StateRepository},
+    sync::runner::{RunParams, run_sync_dry_run, run_sync_once},
 };
 
 #[derive(Debug, Parser)]
@@ -70,20 +70,29 @@ async fn main() -> Result<()> {
         }
         Command::SyncOnce { dry_run } => {
             config.validate_runtime()?;
-            sync_once(&Application::from_config(&config, false)?, *dry_run).await?;
+            let mode = if *dry_run {
+                ApplicationMode::DryRun
+            } else {
+                ApplicationMode::SyncWriter
+            };
+            sync_once(&Application::from_config(&config, mode)?, *dry_run).await?;
         }
         Command::Check { write_test } => {
             config.validate_runtime()?;
-            check(&Application::from_config(&config, true)?, *write_test).await?;
+            check(
+                &Application::from_config(&config, ApplicationMode::Check)?,
+                *write_test,
+            )
+            .await?;
         }
         // Redmine-only commands need neither the Nextcloud secret nor the state DB.
         Command::ListRedmineStatuses => {
-            list_redmine_statuses(redmine_nextcloud_sync::bootstrap::redmine_client(&config)?)
-                .await?;
+            let app = Application::from_config(&config, ApplicationMode::RedmineOnly)?;
+            list_redmine_statuses(app.redmine).await?;
         }
         Command::ListActiveAssignees => {
-            list_active_assignees(redmine_nextcloud_sync::bootstrap::redmine_client(&config)?)
-                .await?;
+            let app = Application::from_config(&config, ApplicationMode::RedmineOnly)?;
+            list_active_assignees(app.redmine).await?;
         }
     }
 
@@ -104,7 +113,7 @@ fn init_logging() {
 struct Application {
     redmine: RedmineClient,
     caldav: Option<CalDavClient>,
-    state: Option<StateRepository>,
+    state: StateAccess,
     source_id: String,
     redmine_base_url: String,
     in_progress_status_ids: Vec<u64>,
@@ -113,18 +122,29 @@ struct Application {
     timezone: chrono_tz::Tz,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ApplicationMode {
+    SyncWriter,
+    DryRun,
+    Check,
+    RedmineOnly,
+}
+
+enum StateAccess {
+    Writer(StateRepository),
+    Snapshot(Vec<ManagedObject>),
+    Empty,
+    None,
+}
+
 impl Application {
-    /// Builds the clients a command actually needs. `needs_caldav` gates the
-    /// Nextcloud secret and client; the state database is opened only when
-    /// `open_state` is true (never for dry runs or Redmine-only commands).
-    fn from_config(config: &Config, open_state: bool) -> Result<Self> {
+    /// Builds only the clients and state access required by `mode`.
+    fn from_config(config: &Config, mode: ApplicationMode) -> Result<Self> {
         let redmine = redmine_nextcloud_sync::bootstrap::redmine_client(config)?;
-        // One-shot commands always need the calendar; Redmine-only commands
-        // never reach this constructor.
-        let caldav = Some(redmine_nextcloud_sync::bootstrap::caldav_client(config)?);
-        let state = open_state
-            .then(|| StateRepository::open(&config.service.state_path))
+        let caldav = (mode != ApplicationMode::RedmineOnly)
+            .then(|| redmine_nextcloud_sync::bootstrap::caldav_client(config))
             .transpose()?;
+        let state = state_access(&config.service.state_path, &config.service.source_id, mode)?;
         Ok(Self {
             redmine,
             caldav,
@@ -139,16 +159,27 @@ impl Application {
     }
 }
 
+fn state_access(
+    path: &std::path::Path,
+    source_id: &str,
+    mode: ApplicationMode,
+) -> Result<StateAccess> {
+    Ok(match mode {
+        ApplicationMode::SyncWriter => StateAccess::Writer(StateRepository::open(path)?),
+        ApplicationMode::DryRun if path.exists() => {
+            let state = StateRepository::open_read_only(path)?;
+            StateAccess::Snapshot(state.list_managed(source_id)?)
+        }
+        ApplicationMode::DryRun => StateAccess::Empty,
+        ApplicationMode::Check | ApplicationMode::RedmineOnly => StateAccess::None,
+    })
+}
+
 async fn sync_once(app: &Application, dry_run: bool) -> Result<()> {
     let caldav = app
         .caldav
         .as_ref()
         .context("sync requires the Nextcloud client")?;
-    let state = app
-        .state
-        .as_ref()
-        .context("sync requires the state database")?;
-
     let issues = app.redmine.fetch_active_issues().await?;
     let dtstamp = chrono::Utc::now();
     let params = RunParams {
@@ -159,11 +190,20 @@ async fn sync_once(app: &Application, dry_run: bool) -> Result<()> {
         in_progress_status_ids: &app.in_progress_status_ids,
         today: dtstamp.with_timezone(&app.timezone).date_naive(),
         colors: &app.colors,
-        dry_run,
         dtstamp,
     };
 
-    let outcome = run_sync_once(&params, caldav, state).await?;
+    let outcome = match &app.state {
+        StateAccess::Writer(state) if !dry_run => run_sync_once(&params, caldav, state).await?,
+        StateAccess::Snapshot(rows) if dry_run => run_sync_dry_run(&params, caldav, rows).await?,
+        StateAccess::Empty if dry_run => run_sync_dry_run(&params, caldav, &[]).await?,
+        StateAccess::Writer(_)
+        | StateAccess::Snapshot(_)
+        | StateAccess::Empty
+        | StateAccess::None => {
+            bail!("invalid state access for sync mode")
+        }
+    };
 
     if dry_run {
         println!("Dry-run plan (no writes performed):");
@@ -264,4 +304,42 @@ async fn list_active_assignees(redmine: RedmineClient) -> Result<()> {
         println!("{id:<8} {name}");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dry_run_without_state_creates_nothing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("missing/state.sqlite3");
+        assert!(matches!(
+            state_access(&path, "source", ApplicationMode::DryRun).expect("state access"),
+            StateAccess::Empty
+        ));
+        assert!(!path.parent().expect("parent").exists());
+        assert!(!path.with_extension("lock").exists());
+    }
+
+    #[test]
+    fn dry_run_reads_existing_state_without_taking_writer_lock() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("state.sqlite3");
+        let writer = StateRepository::open(&path).expect("writer");
+        let access = state_access(&path, "source", ApplicationMode::DryRun).expect("snapshot");
+        assert!(matches!(access, StateAccess::Snapshot(rows) if rows.is_empty()));
+        drop(writer);
+    }
+
+    #[test]
+    fn check_does_not_open_or_create_state() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("missing/state.sqlite3");
+        assert!(matches!(
+            state_access(&path, "source", ApplicationMode::Check).expect("state access"),
+            StateAccess::None
+        ));
+        assert!(!path.exists());
+    }
 }

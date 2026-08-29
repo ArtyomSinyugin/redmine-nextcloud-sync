@@ -39,8 +39,6 @@ pub struct RunParams<'a> {
     pub in_progress_status_ids: &'a [u64],
     pub today: chrono::NaiveDate,
     pub colors: &'a ColorPalette,
-    /// When `true`, the plan is computed but no CalDAV writes occur.
-    pub dry_run: bool,
     /// The timestamp used for `DTSTAMP`/`LAST-MODIFIED` in built events.
     pub dtstamp: DateTime<Utc>,
 }
@@ -58,7 +56,6 @@ pub struct OwnedRunParams {
     pub in_progress_status_ids: Vec<u64>,
     pub today: chrono::NaiveDate,
     pub colors: ColorPalette,
-    pub dry_run: bool,
     pub dtstamp: DateTime<Utc>,
 }
 
@@ -74,7 +71,6 @@ impl OwnedRunParams {
             in_progress_status_ids: &self.in_progress_status_ids,
             today: self.today,
             colors: &self.colors,
-            dry_run: self.dry_run,
             dtstamp: self.dtstamp,
         }
     }
@@ -94,23 +90,54 @@ pub async fn run_sync_once(
     caldav: &CalDavClient,
     state: &StateRepository,
 ) -> Result<SyncOutcome, Error> {
-    if params.dry_run {
-        // Dry runs compute the plan only: no run row, no object changes.
-        return reconcile_once(params, caldav, state, None).await;
-    }
-
-    // A run is opened lazily inside the final state transaction: on failure
-    // there is no row to close and no partial object changes to roll back.
-    let run = Some((Uuid::new_v4().to_string(), now_rfc3339()));
-    reconcile_once(params, caldav, state, run).await
+    let state_rows = state.list_managed(params.source_id)?;
+    let (plan, current, workload) = build_plan(params, caldav, &state_rows).await?;
+    apply_plan(ApplyPlan {
+        params,
+        caldav,
+        state,
+        plan,
+        current: &current,
+        state_rows: &state_rows,
+        workload,
+        run: Some((Uuid::new_v4().to_string(), now_rfc3339())),
+    })
+    .await
 }
 
-async fn reconcile_once(
+/// Computes a complete synchronization plan without writing CalDAV or SQLite.
+///
+/// # Errors
+///
+/// Propagates CalDAV and calendar errors. `state_rows` may be empty when the
+/// state database does not exist.
+pub async fn run_sync_dry_run(
     params: &RunParams<'_>,
     caldav: &CalDavClient,
-    state: &StateRepository,
-    run: Option<(String, String)>,
+    state_rows: &[ManagedObject],
 ) -> Result<SyncOutcome, Error> {
+    let (plan, _, workload) = build_plan(params, caldav, state_rows).await?;
+    Ok(SyncOutcome {
+        fetched_issues: params.issues.len(),
+        created: plan.creates.len(),
+        updated: plan.updates.len(),
+        deleted: plan.deletes.len(),
+        workload,
+    })
+}
+
+async fn build_plan(
+    params: &RunParams<'_>,
+    caldav: &CalDavClient,
+    state_rows: &[ManagedObject],
+) -> Result<
+    (
+        super::planner::SyncPlan,
+        Vec<crate::nextcloud::multistatus::Resource>,
+        WorkloadSnapshot,
+    ),
+    Error,
+> {
     let workload = calculate_workload(
         params.issues,
         params.team,
@@ -134,37 +161,15 @@ async fn reconcile_once(
     // Current state from the live calendar and from SQLite. Only managed objects
     // (correct prefix) are considered; foreign objects are never touched.
     let current: Vec<crate::nextcloud::multistatus::Resource> = caldav.list_resources().await?;
-    let state_rows: Vec<ManagedObject> = state.list_managed(params.source_id)?;
-
     let plan = reconcile(
         params.source_id,
         desired,
         &current,
-        &state_rows,
+        state_rows,
         params.dtstamp,
     )?;
 
-    if params.dry_run {
-        Ok(SyncOutcome {
-            fetched_issues: params.issues.len(),
-            created: plan.creates.len(),
-            updated: plan.updates.len(),
-            deleted: plan.deletes.len(),
-            workload,
-        })
-    } else {
-        apply_plan(ApplyPlan {
-            params,
-            caldav,
-            state,
-            plan,
-            current: &current,
-            state_rows: &state_rows,
-            workload,
-            run,
-        })
-        .await
-    }
+    Ok((plan, current, workload))
 }
 
 /// The inputs for applying one reconciliation plan to CalDAV and SQLite.

@@ -12,7 +12,7 @@ use chrono::{NaiveDate, TimeZone, Utc};
 use redmine_nextcloud_sync::{
     domain::Issue,
     state::StateRepository,
-    sync::runner::{OwnedRunParams, run_sync_once},
+    sync::runner::{OwnedRunParams, run_sync_dry_run, run_sync_once},
 };
 use wiremock::matchers::{body_string_contains, header, method};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -36,7 +36,6 @@ fn params(issues: Vec<Issue>) -> OwnedRunParams {
         in_progress_status_ids: vec![3],
         today: NaiveDate::from_ymd_opt(2026, 7, 25).expect("date"),
         colors: colors(),
-        dry_run: false,
         dtstamp: Utc
             .with_ymd_and_hms(2026, 7, 13, 9, 0, 0)
             .single()
@@ -344,10 +343,9 @@ async fn dry_run_does_not_write_sync_journal() {
     let state = StateRepository::open(&state_path).expect("state must open");
     let server = MockServer::start().await;
     mount_listing(&server, &[]).await;
-    let mut dry_run = params(vec![issue(381, 17, 24)]);
-    dry_run.dry_run = true;
-
-    let outcome = run_sync_once(&dry_run.borrow(), &client(&server.uri()), &state)
+    let dry_run = params(vec![issue(381, 17, 24)]);
+    let state_rows = state.list_managed(SOURCE).expect("read state");
+    let outcome = run_sync_dry_run(&dry_run.borrow(), &client(&server.uri()), &state_rows)
         .await
         .expect("dry run");
     assert_eq!(outcome.created, 2);

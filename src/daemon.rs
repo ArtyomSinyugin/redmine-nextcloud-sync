@@ -102,7 +102,6 @@ pub async fn sync_cycle(
         in_progress_status_ids: &runtime.in_progress_status_ids,
         today,
         colors: &runtime.colors,
-        dry_run: false,
         dtstamp,
     };
 
