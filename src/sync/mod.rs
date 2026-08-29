@@ -12,5 +12,8 @@ mod planner;
 mod reconciler;
 pub mod runner;
 
-pub use planner::{DesiredEvent, PlanInput, PlannedDelete, SyncPlan};
+pub use planner::{
+    DesiredEvent, PlanInput, PlannedDelete, SyncPlan, hash_payload, plan_desired_events,
+};
+pub use reconciler::reconcile;
 pub use runner::{SyncOutcome, run_sync_once};

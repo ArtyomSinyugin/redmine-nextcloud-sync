@@ -25,6 +25,10 @@ struct CurrentObject {
 /// * `current` — objects observed in the calendar (`PROPFIND Depth 1`); the caller
 ///   should pass only entries whose name carries this service's managed prefix.
 /// * `state` — reliable rows from SQLite.
+///
+/// # Errors
+///
+/// Returns [`Error::InvalidIssueData`] if a managed resource name cannot be parsed.
 pub fn reconcile(
     source_id: &str,
     desired: Vec<DesiredEvent>,
