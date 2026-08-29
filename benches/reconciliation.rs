@@ -106,7 +106,18 @@ fn run_reconciliation(count: usize) {
         })
         .collect();
 
-    black_box(reconcile(SOURCE, desired, &current, &state).expect("plan"));
+    black_box(
+        reconcile(
+            SOURCE,
+            desired,
+            &current,
+            &state,
+            Utc.with_ymd_and_hms(2026, 7, 13, 9, 0, 0)
+                .single()
+                .expect("ts"),
+        )
+        .expect("plan"),
+    );
 }
 
 #[divan::bench]

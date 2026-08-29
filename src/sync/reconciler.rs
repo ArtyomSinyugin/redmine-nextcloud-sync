@@ -58,6 +58,7 @@ pub fn reconcile(
     desired: Vec<DesiredEvent>,
     current: &[Resource],
     state: &[ManagedObject],
+    dtstamp: chrono::DateTime<chrono::Utc>,
 ) -> Result<SyncPlan, Error> {
     let state_by_name: HashMap<&str, &ManagedObject> = state
         .iter()
@@ -95,7 +96,10 @@ pub fn reconcile(
     // Creates and updates.
     for mut event in desired {
         match current_by_name.get(&event.name) {
-            None => plan.creates.push(event),
+            None => {
+                render_desired(&mut event, dtstamp)?;
+                plan.creates.push(event);
+            }
             Some(current) => {
                 // Ownership must be provable from the live object: canonical
                 // name + expected UID + both ownership markers.
@@ -116,7 +120,7 @@ pub fn reconcile(
                 };
                 if !(hash_matches && etag_matches) {
                     event.sequence = current.sequence.saturating_add(1);
-                    set_sequence(&mut event)?;
+                    render_desired(&mut event, dtstamp)?;
                     plan.updates.push(event);
                 }
             }
@@ -148,19 +152,19 @@ pub fn reconcile(
     Ok(plan)
 }
 
-fn set_sequence(event: &mut DesiredEvent) -> Result<(), Error> {
-    let value_start = event
-        .ics
-        .find("SEQUENCE:")
-        .map(|start| start + "SEQUENCE:".len())
-        .ok_or_else(|| Error::CalendarPayload(format!("{} has no SEQUENCE", event.name)))?;
-    let value_end = event.ics[value_start..]
-        .find("\r\n")
-        .map(|end| value_start + end)
-        .ok_or_else(|| Error::CalendarPayload(format!("{} has malformed SEQUENCE", event.name)))?;
-    event
-        .ics
-        .replace_range(value_start..value_end, &event.sequence.to_string());
+/// Renders a desired event's ICS in place (lazy serialization: only objects
+/// that actually change are rendered).
+fn render_desired(
+    event: &mut DesiredEvent,
+    dtstamp: chrono::DateTime<chrono::Utc>,
+) -> Result<(), Error> {
+    if event.ics.is_empty() {
+        event.ics = event
+            .spec
+            .render(dtstamp, event.sequence)
+            .map_err(|error| Error::CalendarPayload(format!("{}: {error}", event.name)))?
+            .ics;
+    }
     Ok(())
 }
 
@@ -210,6 +214,12 @@ mod tests {
         EntityTag::parse(&format!("\"{raw}\""))
             .map(Some)
             .expect("valid tag")
+    }
+
+    fn test_dtstamp() -> chrono::DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 7, 13, 9, 0, 0)
+            .single()
+            .expect("ts")
     }
 
     fn colors() -> ColorPalette {
@@ -302,7 +312,7 @@ mod tests {
     fn empty_calendar_yields_creates_only() {
         let desired = desired_for(381);
         let desired_len = desired.len();
-        let plan = reconcile(SOURCE, desired, &[], &[]).expect("plan");
+        let plan = reconcile(SOURCE, desired, &[], &[], test_dtstamp()).expect("plan");
         assert_eq!(plan.creates.len(), desired_len);
         assert!(plan.updates.is_empty());
         assert!(plan.deletes.is_empty());
@@ -316,7 +326,7 @@ mod tests {
             .map(|event| state_row(&event.name, &event.kind, &event.payload_hash))
             .collect();
         let desired_len = desired.len();
-        let plan = reconcile(SOURCE, desired, &[], &state).expect("plan");
+        let plan = reconcile(SOURCE, desired, &[], &state, test_dtstamp()).expect("plan");
         assert_eq!(plan.creates.len(), desired_len);
         assert_eq!(plan.orphaned_state.len(), desired_len);
     }
@@ -337,7 +347,7 @@ mod tests {
                 calendar_data: Some(owned_payload(&uid_of(event))),
             })
             .collect();
-        let plan = reconcile(SOURCE, desired, &current, &state).expect("plan");
+        let plan = reconcile(SOURCE, desired, &current, &state, test_dtstamp()).expect("plan");
         assert!(plan.creates.is_empty());
         assert!(plan.updates.is_empty());
         assert!(plan.deletes.is_empty());
@@ -360,7 +370,7 @@ mod tests {
                 calendar_data: Some(owned_payload(&uid_of(event))),
             })
             .collect();
-        let plan = reconcile(SOURCE, desired, &current, &state).expect("plan");
+        let plan = reconcile(SOURCE, desired, &current, &state, test_dtstamp()).expect("plan");
         assert_eq!(plan.updates.len(), desired_len);
         assert!(plan.creates.is_empty());
         assert!(
@@ -374,7 +384,7 @@ mod tests {
     fn stale_state_object_is_deleted() {
         let desired: Vec<DesiredEvent> = vec![];
         let state = vec![state_row("rm-alt-orchestra-issue-381.ics", "task", "hash")];
-        let plan = reconcile(SOURCE, desired, &[], &state).expect("plan");
+        let plan = reconcile(SOURCE, desired, &[], &state, test_dtstamp()).expect("plan");
         assert!(plan.deletes.is_empty());
         assert_eq!(plan.orphaned_state[0].object_id, "381");
     }
@@ -392,7 +402,7 @@ mod tests {
                 "rm-{SOURCE}-issue-381@redmine-nextcloud-sync"
             ))),
         }];
-        let plan = reconcile(SOURCE, desired, &current, &[]).expect("plan");
+        let plan = reconcile(SOURCE, desired, &current, &[], test_dtstamp()).expect("plan");
         // The task is present in the calendar -> update, not create; summary is new.
         assert!(plan.updates.iter().any(|u| u.object_id == "381"));
         assert!(!plan.creates.iter().any(|c| c.object_id == "381"));
@@ -407,7 +417,7 @@ mod tests {
             content_type: None,
             calendar_data: None,
         };
-        let plan = reconcile(SOURCE, desired, &[foreign], &[]).expect("plan");
+        let plan = reconcile(SOURCE, desired, &[foreign], &[], test_dtstamp()).expect("plan");
         assert!(plan.deletes.is_empty());
     }
 
@@ -420,7 +430,7 @@ mod tests {
             content_type: None,
             calendar_data: None,
         };
-        let plan = reconcile(SOURCE, desired, &[other], &[]).expect("plan");
+        let plan = reconcile(SOURCE, desired, &[other], &[], test_dtstamp()).expect("plan");
         assert!(plan.deletes.is_empty());
     }
 
@@ -443,7 +453,7 @@ mod tests {
                 calendar_data: Some(owned_payload(&uid_of(event))),
             })
             .collect();
-        let plan = reconcile(SOURCE, desired, &current, &state).expect("plan");
+        let plan = reconcile(SOURCE, desired, &current, &state, test_dtstamp()).expect("plan");
         assert!(plan.creates.is_empty());
         assert_eq!(plan.updates.len(), state.len());
     }
@@ -466,7 +476,7 @@ mod tests {
             content_type: None,
             calendar_data: Some("BEGIN:VCALENDAR\r\nUID:rm-alt-orchestra-issue-381@redmine-nextcloud-sync\r\nEND:VCALENDAR".into()),
         }];
-        let result = reconcile(SOURCE, desired, &current, &[]);
+        let result = reconcile(SOURCE, desired, &current, &[], test_dtstamp());
         assert!(
             matches!(result, Err(Error::OwnershipConflict { .. })),
             "expected OwnershipConflict, got {result:?}"
@@ -486,7 +496,7 @@ mod tests {
                 "rm-{SOURCE}-issue-999@redmine-nextcloud-sync"
             ))),
         }];
-        let result = reconcile(SOURCE, desired, &current, &[]);
+        let result = reconcile(SOURCE, desired, &current, &[], test_dtstamp());
         assert!(
             matches!(result, Err(Error::OwnershipConflict { .. })),
             "expected OwnershipConflict, got {result:?}"
@@ -506,7 +516,7 @@ mod tests {
             content_type: None,
             calendar_data: None,
         };
-        let plan = reconcile(SOURCE, desired, &[garbage], &[]).expect("plan");
+        let plan = reconcile(SOURCE, desired, &[garbage], &[], test_dtstamp()).expect("plan");
         assert!(plan.deletes.is_empty());
         assert!(plan.updates.is_empty());
         assert!(plan.creates.iter().any(|c| c.object_id == "381"));

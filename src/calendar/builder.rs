@@ -1,5 +1,6 @@
 use chrono::{DateTime, NaiveDate, Utc};
 use icalendar::{Calendar, Component, Event, EventLike, Property};
+use sha2::Digest;
 
 use crate::domain::{Issue, LoadLevel, TeamMember, classify_load};
 
@@ -67,7 +68,110 @@ pub struct RenderContext<'a> {
     pub sequence: u32,
 }
 
-/// Builds a task event from the domain model.
+/// The logical (non-rendered) description of one calendar object.
+///
+/// Change detection works on this spec, not on the rendered ICS: a `NoOp`
+/// decision never serializes an event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EventSpec {
+    /// Stable iCalendar `UID`.
+    pub uid: String,
+    /// The DAV resource file name for the object.
+    pub name: String,
+    /// `task` or `member_summary`.
+    pub kind: &'static str,
+    /// Redmine issue id or team member id.
+    pub object_id: u64,
+    /// All-day start (inclusive).
+    pub start: NaiveDate,
+    /// All-day end (exclusive).
+    pub end_exclusive: NaiveDate,
+    pub summary: String,
+    pub description: String,
+    /// RFC 7986 `COLOR` value.
+    pub color: String,
+    /// Comma-joined `CATEGORIES` value.
+    pub categories: String,
+    /// Redmine issue URL (`task` events only).
+    pub url: Option<String>,
+    /// Extra `X-REDMINE-*` properties in deterministic order.
+    pub x_properties: Vec<(&'static str, String)>,
+}
+
+impl EventSpec {
+    /// The fingerprint compared against the stored payload hash.
+    ///
+    /// It covers exactly the logical fields that survive across cycles;
+    /// `DTSTAMP`/`LAST-MODIFIED`/`SEQUENCE` are excluded on purpose.
+    #[must_use]
+    pub fn fingerprint(&self) -> String {
+        let mut hasher = sha2::Sha256::new();
+        for line in [
+            self.uid.as_str(),
+            self.name.as_str(),
+            self.kind,
+            &self.object_id.to_string(),
+            &self.start.format("%Y%m%d").to_string(),
+            &self.end_exclusive.format("%Y%m%d").to_string(),
+            &self.summary,
+            &self.description,
+            &self.color,
+            &self.categories,
+            self.url.as_deref().unwrap_or_default(),
+        ] {
+            hasher.update(line.as_bytes());
+            hasher.update(b"\n");
+        }
+        for (key, value) in &self.x_properties {
+            hasher.update(key.as_bytes());
+            hasher.update(b":");
+            hasher.update(value.as_bytes());
+            hasher.update(b"\n");
+        }
+        let digest = hasher.finalize();
+        let mut hex = String::with_capacity(digest.len() * 2);
+        for byte in digest {
+            use std::fmt::Write;
+            let _ = write!(hex, "{byte:02x}");
+        }
+        hex
+    }
+
+    /// Renders the full VCALENDAR document with the given `SEQUENCE`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CalendarError::IssueDate`] on date overflow.
+    pub fn render(
+        &self,
+        dtstamp: DateTime<Utc>,
+        sequence: u32,
+    ) -> Result<EventPayload, CalendarError> {
+        let mut event = Event::new();
+        event.uid(&self.uid);
+        event.starts(self.start);
+        event.ends(self.end_exclusive);
+        event.summary(&self.summary);
+        event.description(&self.description);
+        event.timestamp(dtstamp);
+        event.last_modified(dtstamp);
+        event.sequence(sequence);
+        event.status(icalendar::EventStatus::Confirmed);
+
+        if let Some(url) = &self.url {
+            event.url(url);
+        }
+        add_plain_property(&mut event, "TRANSP", "TRANSPARENT");
+        add_plain_property(&mut event, "COLOR", &self.color);
+        add_text_property(&mut event, "CATEGORIES", &self.categories);
+        for (key, value) in &self.x_properties {
+            add_plain_property(&mut event, key, value);
+        }
+        Ok(render_calendar(self.uid.clone(), event))
+    }
+}
+
+/// Builds the logical spec of a task event.
 ///
 /// # Errors
 ///
@@ -81,7 +185,7 @@ pub fn build_task_event(
     overdue: bool,
     colors: &ColorPalette,
     ctx: RenderContext<'_>,
-) -> Result<EventPayload, CalendarError> {
+) -> Result<EventSpec, CalendarError> {
     let range = crate::domain::event_date_range(issue)?;
     let Some(range) = range else {
         return Err(CalendarError::IssueWithoutDates);
@@ -90,62 +194,51 @@ pub fn build_task_event(
     let RenderContext {
         source_id,
         redmine_base_url,
-        dtstamp,
-        last_modified,
-        sequence,
+        ..
     } = ctx;
     let uid = format!("rm-{source_id}-issue-{}@{UID_DOMAIN}", issue.id);
     let summary = task_summary(member, issue, level, active_count, overdue);
     let description = task_description(issue, member, level, active_count, overdue);
-    let color = colors.for_issue(level, overdue);
-
-    let mut event = Event::new();
-    event.uid(&uid);
-    event.starts(range.start);
-    event.ends(range.end_exclusive);
-    event.summary(&summary);
-    event.description(&description);
-    event.timestamp(dtstamp);
-    event.last_modified(last_modified);
-    event.sequence(sequence);
-    event.status(icalendar::EventStatus::Confirmed);
-    event.url(&format!("{redmine_base_url}/issues/{}", issue.id));
-
-    add_plain_property(&mut event, "TRANSP", "TRANSPARENT");
-    add_plain_property(&mut event, "COLOR", color);
+    let color = colors.for_issue(level, overdue).to_owned();
 
     let mut categories: Vec<&str> = vec!["REDMINE", "WORKLOAD", load_category(level)];
     if overdue {
         categories.push("OVERDUE");
     }
-    add_text_property(&mut event, "CATEGORIES", &categories.join(","));
 
-    add_plain_property(&mut event, "X-REDMINE-SOURCE-ID", source_id);
-    add_plain_property(&mut event, "X-REDMINE-ISSUE-ID", &issue.id.to_string());
-    add_plain_property(
-        &mut event,
-        "X-REDMINE-PROJECT-ID",
-        &issue.project.id.to_string(),
-    );
-    add_plain_property(
-        &mut event,
-        "X-REDMINE-STATUS-ID",
-        &issue.status.id.to_string(),
-    );
+    let mut x_properties: Vec<(&'static str, String)> = vec![
+        ("X-REDMINE-SOURCE-ID", source_id.to_owned()),
+        ("X-REDMINE-ISSUE-ID", issue.id.to_string()),
+        ("X-REDMINE-PROJECT-ID", issue.project.id.to_string()),
+        ("X-REDMINE-STATUS-ID", issue.status.id.to_string()),
+    ];
     if let Some(assignee) = &issue.assigned_to {
-        add_plain_property(
-            &mut event,
-            "X-REDMINE-ASSIGNEE-ID",
-            &assignee.id.to_string(),
-        );
+        x_properties.push(("X-REDMINE-ASSIGNEE-ID", assignee.id.to_string()));
     }
-    add_plain_property(&mut event, "X-WORKLOAD-LEVEL", level.as_str());
+    x_properties.push(("X-WORKLOAD-LEVEL", level.as_str().to_owned()));
     if overdue {
-        add_plain_property(&mut event, "X-REDMINE-OVERDUE", "TRUE");
+        x_properties.push(("X-REDMINE-OVERDUE", "TRUE".to_owned()));
     }
-    add_plain_property(&mut event, "X-SYNC-OWNER", UID_DOMAIN);
+    x_properties.push(("X-SYNC-OWNER", UID_DOMAIN.to_owned()));
 
-    Ok(render_calendar(uid, event))
+    Ok(EventSpec {
+        uid,
+        name: crate::sync::ManagedResourceName::render(
+            source_id,
+            crate::sync::ManagedKind::Task,
+            &issue.id.to_string(),
+        ),
+        kind: "task",
+        object_id: issue.id,
+        start: range.start,
+        end_exclusive: range.end_exclusive,
+        summary,
+        description,
+        color,
+        categories: categories.join(","),
+        url: Some(format!("{redmine_base_url}/issues/{}", issue.id)),
+        x_properties,
+    })
 }
 
 /// Builds the daily member summary event.
@@ -160,14 +253,8 @@ pub fn build_member_summary_event(
     today: NaiveDate,
     colors: &ColorPalette,
     ctx: RenderContext<'_>,
-) -> Result<EventPayload, CalendarError> {
-    let RenderContext {
-        source_id,
-        redmine_base_url: _,
-        dtstamp,
-        last_modified,
-        sequence,
-    } = ctx;
+) -> Result<EventSpec, CalendarError> {
+    let RenderContext { source_id, .. } = ctx;
     let level = classify_load(active_issue_ids.len());
     let uid = format!(
         "rm-{source_id}-summary-{}@{UID_DOMAIN}",
@@ -176,34 +263,29 @@ pub fn build_member_summary_event(
     let summary = summary_title(member, level, active_issue_ids.len(), overdue_count);
     let description = summary_description(member, active_issue_ids, overdue_count);
 
-    let mut event = Event::new();
-    event.uid(&uid);
-    event.starts(today);
-    event.ends(crate::domain::event_date_range_exclusive_end(today)?);
-    event.summary(&summary);
-    event.description(&description);
-    event.timestamp(dtstamp);
-    event.last_modified(last_modified);
-    event.sequence(sequence);
-    event.status(icalendar::EventStatus::Confirmed);
-
-    add_plain_property(&mut event, "TRANSP", "TRANSPARENT");
-    add_plain_property(&mut event, "COLOR", colors.for_level(level));
-    add_text_property(
-        &mut event,
-        "CATEGORIES",
-        &format!("REDMINE,WORKLOAD-SUMMARY,{}", load_category(level)),
-    );
-    add_plain_property(&mut event, "X-REDMINE-SOURCE-ID", source_id);
-    add_plain_property(
-        &mut event,
-        "X-REDMINE-ASSIGNEE-ID",
-        &member.redmine_user_id.to_string(),
-    );
-    add_plain_property(&mut event, "X-WORKLOAD-LEVEL", level.as_str());
-    add_plain_property(&mut event, "X-SYNC-OWNER", UID_DOMAIN);
-
-    Ok(render_calendar(uid, event))
+    Ok(EventSpec {
+        uid,
+        name: crate::sync::ManagedResourceName::render(
+            source_id,
+            crate::sync::ManagedKind::MemberSummary,
+            &member.redmine_user_id.to_string(),
+        ),
+        kind: "member_summary",
+        object_id: member.redmine_user_id,
+        start: today,
+        end_exclusive: crate::domain::event_date_range_exclusive_end(today)?,
+        summary,
+        description,
+        color: colors.for_level(level).to_owned(),
+        categories: format!("REDMINE,WORKLOAD-SUMMARY,{}", load_category(level)),
+        url: None,
+        x_properties: vec![
+            ("X-REDMINE-SOURCE-ID", source_id.to_owned()),
+            ("X-REDMINE-ASSIGNEE-ID", member.redmine_user_id.to_string()),
+            ("X-WORKLOAD-LEVEL", level.as_str().to_owned()),
+            ("X-SYNC-OWNER", UID_DOMAIN.to_owned()),
+        ],
+    })
 }
 
 fn task_summary(
@@ -428,16 +510,17 @@ mod tests {
     }
 
     fn task_payload(overdue: bool) -> EventPayload {
-        build_task_event(
+        let spec = build_task_event(
             &issue(381, Some(date(13)), Some(date(24))),
             &member(),
             LoadLevel::High,
             3,
             overdue,
             &colors(),
-            ctx(4),
+            ctx(0),
         )
-        .expect("task event must build")
+        .expect("task event must build");
+        spec.render(timestamp(), 4).expect("render")
     }
 
     #[test]
@@ -591,9 +674,9 @@ mod tests {
             }),
             ..issue(381, Some(date(13)), Some(date(24)))
         };
-        let payload =
-            build_task_event(&issue, &member, LoadLevel::Low, 1, false, &colors(), ctx(0))
-                .expect("task event must build");
+        let spec = build_task_event(&issue, &member, LoadLevel::Low, 1, false, &colors(), ctx(0))
+            .expect("task event must build");
+        let payload = spec.render(timestamp(), 0).expect("render");
 
         let ics = &payload.ics;
         // SUMMARY is a Text property: ; , \ must be escaped.
@@ -605,9 +688,9 @@ mod tests {
         let long_name = "Очень ".repeat(30);
         let mut member = member();
         member.display_name = long_name.clone();
-        let payload =
-            build_member_summary_event(&member, &[1, 2, 3], 0, date(25), &colors(), ctx(0))
-                .expect("summary must build");
+        let spec = build_member_summary_event(&member, &[1, 2, 3], 0, date(25), &colors(), ctx(0))
+            .expect("summary must build");
+        let payload = spec.render(timestamp(), 0).expect("render");
 
         let ics = &payload.ics;
         assert!(ics.contains("\r\n "));
@@ -629,8 +712,9 @@ mod tests {
 
     #[test]
     fn builds_member_summary_with_zero_issues() {
-        let payload = build_member_summary_event(&member(), &[], 0, date(25), &colors(), ctx(0))
+        let spec = build_member_summary_event(&member(), &[], 0, date(25), &colors(), ctx(0))
             .expect("summary must build");
+        let payload = spec.render(timestamp(), 0).expect("render");
 
         let ics = &payload.ics;
         let unfolded = unfold(ics);
@@ -650,9 +734,10 @@ mod tests {
 
     #[test]
     fn summary_lists_issue_ids_and_overdue_count() {
-        let payload =
+        let spec =
             build_member_summary_event(&member(), &[101, 102, 103], 1, date(25), &colors(), ctx(0))
                 .expect("summary must build");
+        let payload = spec.render(timestamp(), 0).expect("render");
 
         let unfolded = unfold(&payload.ics);
         assert_eq!(
@@ -694,7 +779,7 @@ mod tests {
 
     #[test]
     fn due_only_renders_single_day_event() {
-        let payload = build_task_event(
+        let spec = build_task_event(
             &issue(381, None, Some(date(24))),
             &member(),
             LoadLevel::Low,
@@ -704,6 +789,7 @@ mod tests {
             ctx(0),
         )
         .expect("task event must build");
+        let payload = spec.render(timestamp(), 0).expect("render");
         let ics = &payload.ics;
         assert!(ics.contains("DTSTART;VALUE=DATE:20260724"));
         assert!(ics.contains("DTEND;VALUE=DATE:20260725"));
@@ -711,7 +797,7 @@ mod tests {
 
     #[test]
     fn start_only_renders_single_day_event_and_missing_due_note() {
-        let payload = build_task_event(
+        let spec = build_task_event(
             &issue(381, Some(date(13)), None),
             &member(),
             LoadLevel::Low,
@@ -721,6 +807,7 @@ mod tests {
             ctx(0),
         )
         .expect("task event must build");
+        let payload = spec.render(timestamp(), 0).expect("render");
         let ics = &payload.ics;
         assert!(ics.contains("DTSTART;VALUE=DATE:20260713"));
         assert!(ics.contains("DTEND;VALUE=DATE:20260714"));

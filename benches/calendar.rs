@@ -5,7 +5,6 @@ use divan::black_box;
 use redmine_nextcloud_sync::{
     calendar::{ColorPalette, RenderContext, build_task_event},
     domain::{Issue, LoadLevel, Reference, TeamMember},
-    sync::hash_payload,
 };
 
 fn issue() -> Issue {
@@ -50,35 +49,83 @@ fn colors() -> ColorPalette {
     }
 }
 
-fn render_task() -> String {
-    let issue = issue();
-    let member = member();
-    let colors = colors();
+struct Fixture {
+    issue: Issue,
+    member: TeamMember,
+    colors: ColorPalette,
+    dtstamp: chrono::DateTime<Utc>,
+    ctx: RenderContext<'static>,
+}
+
+fn fixture() -> Fixture {
     let dtstamp = Utc
         .with_ymd_and_hms(2026, 7, 13, 9, 0, 0)
         .single()
         .expect("timestamp");
-    let ctx = RenderContext {
-        source_id: "alt-orchestra",
-        redmine_base_url: "https://redmine.example.test",
+    Fixture {
+        issue: issue(),
+        member: member(),
+        colors: colors(),
         dtstamp,
-        last_modified: dtstamp,
-        sequence: 0,
-    };
-    build_task_event(&issue, &member, LoadLevel::High, 3, true, &colors, ctx)
-        .expect("event")
-        .ics
+        ctx: RenderContext {
+            source_id: "alt-orchestra",
+            redmine_base_url: "https://redmine.example.test",
+            dtstamp,
+            last_modified: dtstamp,
+            sequence: 0,
+        },
+    }
 }
 
 #[divan::bench]
-fn fingerprint_ics(bencher: divan::Bencher) {
-    let ics = render_task();
-    bencher.bench(|| black_box(hash_payload(black_box(&ics))));
+fn build_task_spec(bencher: divan::Bencher) {
+    let f = fixture();
+    bencher.bench(|| {
+        black_box(
+            build_task_event(
+                &f.issue,
+                &f.member,
+                LoadLevel::High,
+                3,
+                true,
+                &f.colors,
+                f.ctx,
+            )
+            .expect("event"),
+        )
+    });
+}
+
+#[divan::bench]
+fn spec_fingerprint(bencher: divan::Bencher) {
+    let f = fixture();
+    let spec = build_task_event(
+        &f.issue,
+        &f.member,
+        LoadLevel::High,
+        3,
+        true,
+        &f.colors,
+        f.ctx,
+    )
+    .expect("event");
+    bencher.bench(|| black_box(spec.fingerprint()));
 }
 
 #[divan::bench]
 fn render_task_event(bencher: divan::Bencher) {
-    bencher.bench(|| black_box(render_task()));
+    let f = fixture();
+    let spec = build_task_event(
+        &f.issue,
+        &f.member,
+        LoadLevel::High,
+        3,
+        true,
+        &f.colors,
+        f.ctx,
+    )
+    .expect("event");
+    bencher.bench(|| black_box(spec.render(f.dtstamp, 0).expect("render")));
 }
 
 fn main() {

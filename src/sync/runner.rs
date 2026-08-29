@@ -157,7 +157,13 @@ async fn reconcile_once(
     let current: Vec<crate::nextcloud::multistatus::Resource> = caldav.list_resources().await?;
     let state_rows: Vec<ManagedObject> = state.list_managed(params.source_id)?;
 
-    let plan = reconcile(params.source_id, desired, &current, &state_rows)?;
+    let plan = reconcile(
+        params.source_id,
+        desired,
+        &current,
+        &state_rows,
+        params.dtstamp,
+    )?;
 
     if params.dry_run {
         Ok(SyncOutcome {

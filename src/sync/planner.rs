@@ -4,7 +4,6 @@
 //! Builds the desired set of calendar objects from a Redmine snapshot.
 
 use chrono::{DateTime, NaiveDate, Utc};
-use sha2::{Digest, Sha256};
 
 use crate::{
     calendar::{ColorPalette, RenderContext, build_member_summary_event, build_task_event},
@@ -25,7 +24,7 @@ pub struct PlanInput<'a> {
 }
 
 /// A calendar object the service wants to exist after this cycle.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct DesiredEvent {
     /// `task` or `member_summary`.
     pub kind: String,
@@ -34,12 +33,15 @@ pub struct DesiredEvent {
     /// CalDAV resource file name, e.g. `rm-alt-orchestra-issue-381.ics`.
     pub name: String,
     pub uid: String,
-    /// SHA-256 hex digest of the normalized payload used for change detection.
+    /// SHA-256 hex digest of the logical spec used for change detection.
     pub payload_hash: String,
     /// iCalendar revision written to `SEQUENCE`.
     pub sequence: u32,
-    /// The rendered iCalendar document (CRLF).
+    /// The rendered iCalendar document (CRLF); empty until the object is
+    /// actually created or updated (lazy serialization).
     pub ics: String,
+    /// The logical spec used for lazy rendering.
+    pub spec: crate::calendar::EventSpec,
 }
 
 /// A calendar object that should be removed because it is no longer desired.
@@ -52,7 +54,7 @@ pub struct PlannedDelete {
 }
 
 /// A complete sync plan for one cycle.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default)]
 pub struct SyncPlan {
     pub creates: Vec<DesiredEvent>,
     pub updates: Vec<DesiredEvent>,
@@ -97,18 +99,7 @@ pub fn plan_desired_events(
             input.colors,
             summary_ctx,
         ) {
-            desired.push(DesiredEvent {
-                kind: "member_summary".to_owned(),
-                object_id: member_workload.member.redmine_user_id.to_string(),
-                name: format!(
-                    "rm-{}-summary-{}.ics",
-                    input.source_id, member_workload.member.redmine_user_id
-                ),
-                uid: summary.uid,
-                payload_hash: hash_payload(&summary.ics),
-                sequence: 0,
-                ics: summary.ics,
-            });
+            desired.push(desired_from_spec(summary));
         }
 
         // One task event per active issue that has a valid date range.
@@ -134,15 +125,7 @@ pub fn plan_desired_events(
                 input.colors,
                 task_ctx,
             ) {
-                desired.push(DesiredEvent {
-                    kind: "task".to_owned(),
-                    object_id: issue_id.to_string(),
-                    name: format!("rm-{}-issue-{issue_id}.ics", input.source_id),
-                    uid: task.uid,
-                    payload_hash: hash_payload(&task.ics),
-                    sequence: 0,
-                    ics: task.ics,
-                });
+                desired.push(desired_from_spec(task));
             }
             // Issues without dates or with an invalid range are intentionally
             // not turned into a task event; they remain visible in the summary.
@@ -152,30 +135,22 @@ pub fn plan_desired_events(
     desired
 }
 
-/// Normalizes a payload and returns its SHA-256 hex digest.
-///
-/// `DTSTAMP`/`LAST-MODIFIED`/`SEQUENCE` are volatile across runs even when the
-/// logical content is unchanged, so they are stripped before hashing to keep
-/// change detection stable (spec §19).
-#[must_use]
-pub fn hash_payload(ics: &str) -> String {
-    let mut hasher = Sha256::new();
-    for line in ics.lines().filter(|line| {
-        !matches!(
-            line.split(':').next().unwrap_or(""),
-            "DTSTAMP" | "LAST-MODIFIED" | "SEQUENCE"
-        )
-    }) {
-        hasher.update(line.as_bytes());
-        hasher.update(b"\n");
+fn desired_from_spec(spec: crate::calendar::EventSpec) -> DesiredEvent {
+    let kind = spec.kind.to_owned();
+    let object_id = spec.object_id.to_string();
+    let name = spec.name.clone();
+    let uid = spec.uid.clone();
+    let payload_hash = spec.fingerprint();
+    DesiredEvent {
+        kind,
+        object_id,
+        name,
+        uid,
+        payload_hash,
+        sequence: 0,
+        ics: String::new(),
+        spec,
     }
-    let digest = hasher.finalize();
-    let mut hex = String::with_capacity(digest.len() * 2);
-    for byte in digest {
-        use std::fmt::Write;
-        let _ = write!(hex, "{byte:02x}");
-    }
-    hex
 }
 
 #[cfg(test)]
@@ -256,7 +231,9 @@ mod tests {
         let plan = plan(&[]);
         assert_eq!(plan.len(), 1);
         assert_eq!(plan[0].kind, "member_summary");
-        assert!(plan[0].ics.contains("свободен (0)"));
+        // Lazy serialization: the spec exists but no ICS is rendered for a NoOp.
+        assert!(plan[0].ics.is_empty());
+        assert!(plan[0].spec.summary.contains("свободен (0)"));
     }
 
     #[test]
@@ -281,14 +258,33 @@ mod tests {
     }
 
     #[test]
-    fn hash_changes_when_logical_content_changes() {
+    fn fingerprint_changes_when_logical_content_changes() {
         let before = vec![issue(381, Some(17), Some(date(24)))];
-        // Moving the due date changes DTSTART/DTEND -> different hash.
+        // Moving the due date changes DTSTART/DTEND -> different fingerprint.
         let after = vec![issue(381, Some(17), Some(date(30)))];
         let before_plan = plan(&before);
         let after_plan = plan(&after);
         let task_before = before_plan.iter().find(|e| e.kind == "task").expect("task");
         let task_after = after_plan.iter().find(|e| e.kind == "task").expect("task");
         assert_ne!(task_before.payload_hash, task_after.payload_hash);
+    }
+
+    #[test]
+    fn fingerprint_is_stable_for_identical_specs() {
+        let issues = vec![issue(381, Some(17), Some(date(24)))];
+        let a = plan(&issues);
+        let b = plan(&issues);
+        assert_eq!(a[0].payload_hash, b[0].payload_hash);
+        assert_eq!(a[1].payload_hash, b[1].payload_hash);
+    }
+
+    #[test]
+    fn render_is_lazy_until_reconcile() {
+        let issues = vec![issue(381, Some(17), Some(date(24)))];
+        let plan = plan(&issues);
+        assert!(
+            plan.iter().all(|e| e.ics.is_empty()),
+            "no ICS before reconcile"
+        );
     }
 }
