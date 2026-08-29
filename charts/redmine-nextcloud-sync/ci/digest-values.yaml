@@ -1,0 +1,13 @@
+# Image pinned by digest (immutable content).
+image:
+  digest: "sha256:1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef"
+redmine:
+  baseUrl: "https://redmine.example.test"
+nextcloud:
+  calendarUrl: "https://cloud.example.test/remote.php/dav/calendars/redmine-sync/team/"
+secrets:
+  existingSecret: redmine-nextcloud-sync
+teamMembers:
+  - redmineUserId: 17
+    displayName: "Иван Иванов"
+    enabled: true

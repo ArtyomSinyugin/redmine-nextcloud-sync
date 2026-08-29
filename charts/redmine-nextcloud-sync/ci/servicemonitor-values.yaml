@@ -1,0 +1,12 @@
+# ServiceMonitor enabled (requires the Prometheus Operator CRD).
+metrics:
+  serviceMonitor:
+    enabled: true
+    labels:
+      release: prometheus
+redmine:
+  baseUrl: "https://redmine.example.test"
+nextcloud:
+  calendarUrl: "https://cloud.example.test/remote.php/dav/calendars/redmine-sync/team/"
+secrets:
+  existingSecret: redmine-nextcloud-sync

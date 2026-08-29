@@ -1,0 +1,9 @@
+# Pre-created PVC; the chart must not render its own.
+persistence:
+  existingClaim: rncs-existing-state
+redmine:
+  baseUrl: "https://redmine.example.test"
+nextcloud:
+  calendarUrl: "https://cloud.example.test/remote.php/dav/calendars/redmine-sync/team/"
+secrets:
+  existingSecret: redmine-nextcloud-sync

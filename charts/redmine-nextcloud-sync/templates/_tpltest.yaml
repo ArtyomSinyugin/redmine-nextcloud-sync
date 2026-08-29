@@ -1,0 +1,2 @@
+# debug
+marker-line: {{- $seen := list -}}{{- range .Values.teamMembers -}}{{- if has .redmineUserId $seen -}}DUP:{{ .redmineUserId }}{{ end -}}{{- $seen = append $seen .redmineUserId -}}{{- end -}}

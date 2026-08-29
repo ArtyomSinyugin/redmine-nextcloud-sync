@@ -1,0 +1,81 @@
+# Runs the application's own `check` command in a test Pod. It validates the
+# rendered config, Redmine credentials and Nextcloud calendar access without
+# changing anything (--write-test is not used). The main state PVC is NOT
+# mounted: `check` opens its own throwaway state DB on an emptyDir, which
+# avoids colliding with the running writer's file lock.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: {{ include "rncs.fullname" . }}-test-check
+  labels:
+    {{- include "rncs.selectorLabels" . | nindent 4 }}
+  annotations:
+    "helm.sh/hook": test
+    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
+spec:
+  {{- with .Values.image.pullSecrets }}
+  imagePullSecrets:
+    {{- toYaml . | nindent 8 }}
+  {{- end }}
+  serviceAccountName: {{ include "rncs.serviceAccountName" . }}
+  automountServiceAccountToken: false
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 65532
+    runAsGroup: 65532
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: check
+      image: {{ include "rncs.image" . | quote }}
+      imagePullPolicy: {{ .Values.image.pullPolicy }}
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop:
+            - ALL
+      args:
+        # --config is a global CLI argument and must precede the command.
+        - --config
+        - /etc/redmine-nextcloud-sync/config.toml
+        - check
+      env:
+        - name: REDMINE_API_KEY
+          valueFrom:
+            secretKeyRef:
+              name: {{ .Values.secrets.existingSecret }}
+              key: {{ .Values.secrets.redmineApiKeyKey }}
+        - name: NEXTCLOUD_APP_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: {{ .Values.secrets.existingSecret }}
+              key: {{ .Values.secrets.nextcloudAppPasswordKey }}
+      volumeMounts:
+        - name: config
+          mountPath: /etc/redmine-nextcloud-sync
+          readOnly: true
+        {{- if or .Values.tls.ca.configMapName .Values.tls.ca.secretName }}
+        - name: custom-ca
+          mountPath: /etc/redmine-nextcloud-sync/ca
+          readOnly: true
+        {{- end }}
+        - name: state
+          mountPath: /var/lib/redmine-nextcloud-sync
+  restartPolicy: Never
+  volumes:
+    - name: config
+      configMap:
+        name: {{ include "rncs.fullname" . }}-config
+    {{- if or .Values.tls.ca.configMapName .Values.tls.ca.secretName }}
+    - name: custom-ca
+      {{- if .Values.tls.ca.configMapName }}
+      configMap:
+        name: {{ .Values.tls.ca.configMapName }}
+      {{- else }}
+      secret:
+        secretName: {{ .Values.tls.ca.secretName }}
+      {{- end }}
+    {{- end }}
+    - name: state
+      emptyDir: {}

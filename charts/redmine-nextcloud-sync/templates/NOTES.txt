@@ -1,0 +1,26 @@
+redmine-nextcloud-sync has been installed.
+
+Check the Pod:
+
+  kubectl get pods -l app.kubernetes.io/instance={{ .Release.Name }}
+
+Read logs:
+
+  kubectl logs deployment/{{ include "rncs.fullname" . }}
+
+Health:
+
+  kubectl port-forward service/{{ include "rncs.fullname" . }} {{ .Values.http.port }}:{{ .Values.http.port }}
+
+  curl http://127.0.0.1:{{ .Values.http.port }}/health/live
+  curl http://127.0.0.1:{{ .Values.http.port }}/health/ready
+
+Run Helm tests (validates config, Redmine and Nextcloud credentials):
+
+  helm test {{ .Release.Name }}
+
+Important:
+  This release is a single-writer deployment and intentionally runs exactly
+  one replica (SQLite + file lock). Do not add an HPA or raise the replica
+  count; horizontal scaling requires an external state store plus leader
+  election, which the application does not support yet.
