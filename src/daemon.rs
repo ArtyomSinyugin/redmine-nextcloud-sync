@@ -49,40 +49,13 @@ enum Exit {
 /// Returns [`Error`] when a secret is missing, a client cannot be constructed,
 /// or the state database cannot be opened.
 pub fn build_runtime(config: &Config) -> Result<Runtime, Error> {
-    let api_key = std::env::var(&config.redmine.api_key_env).map_err(|_| {
-        Error::Configuration(crate::config::ConfigError::Validation(format!(
-            "environment variable {} is not set",
-            config.redmine.api_key_env
-        )))
+    // The daemon always needs both clients and the state database.
+    let redmine = crate::bootstrap::redmine_client(config).map_err(|error| {
+        Error::Configuration(crate::config::ConfigError::Validation(error.to_string()))
     })?;
-    let app_password = std::env::var(&config.nextcloud.app_password_env).map_err(|_| {
-        Error::Configuration(crate::config::ConfigError::Validation(format!(
-            "environment variable {} is not set",
-            config.nextcloud.app_password_env
-        )))
+    let caldav = crate::bootstrap::caldav_client(config).map_err(|error| {
+        Error::Configuration(crate::config::ConfigError::Validation(error.to_string()))
     })?;
-
-    let timeout = Duration::from_secs(config.service.request_timeout_seconds);
-    let ca_file: Option<&std::path::Path> = config
-        .service
-        .ca_file
-        .as_deref()
-        .filter(|path| !path.as_os_str().is_empty());
-
-    let redmine = RedmineClient::new(
-        &config.redmine,
-        api_key,
-        timeout,
-        config.service.max_parallel_requests,
-        ca_file,
-    )?;
-    let caldav = CalDavClient::new(
-        &config.nextcloud,
-        &config.service,
-        &app_password,
-        timeout,
-        ca_file,
-    )?;
     let state = StateRepository::open(&config.service.state_path)?;
 
     Ok(Runtime {

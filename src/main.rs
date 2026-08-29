@@ -62,19 +62,29 @@ async fn main() -> Result<()> {
 
     let config = Config::load(&cli.config)
         .with_context(|| format!("loading configuration {}", cli.config.display()))?;
-    if matches!(
-        &cli.command,
-        Command::Run | Command::SyncOnce { .. } | Command::Check { .. }
-    ) {
-        config.validate_runtime()?;
-    }
 
     match &cli.command {
-        Command::Run => daemon::run(&config).await?,
-        Command::SyncOnce { dry_run } => sync_once(&config, *dry_run).await?,
-        Command::Check { write_test } => check(&config, *write_test).await?,
-        Command::ListRedmineStatuses => list_redmine_statuses(&config).await?,
-        Command::ListActiveAssignees => list_active_assignees(&config).await?,
+        Command::Run => {
+            config.validate_runtime()?;
+            daemon::run(&config).await?;
+        }
+        Command::SyncOnce { dry_run } => {
+            config.validate_runtime()?;
+            sync_once(&Application::from_config(&config, false)?, *dry_run).await?;
+        }
+        Command::Check { write_test } => {
+            config.validate_runtime()?;
+            check(&Application::from_config(&config, true)?, *write_test).await?;
+        }
+        // Redmine-only commands need neither the Nextcloud secret nor the state DB.
+        Command::ListRedmineStatuses => {
+            list_redmine_statuses(redmine_nextcloud_sync::bootstrap::redmine_client(&config)?)
+                .await?
+        }
+        Command::ListActiveAssignees => {
+            list_active_assignees(redmine_nextcloud_sync::bootstrap::redmine_client(&config)?)
+                .await?;
+        }
     }
 
     Ok(())
@@ -89,59 +99,72 @@ fn init_logging() {
         .init();
 }
 
-fn read_secret(env_name: &str) -> Result<String> {
-    std::env::var(env_name).with_context(|| format!("environment variable {env_name} is not set"))
+/// Shared runtime construction for CLI one-shots (the daemon keeps its own
+/// `Runtime` builder with the same pieces).
+struct Application {
+    redmine: RedmineClient,
+    caldav: Option<CalDavClient>,
+    state: Option<StateRepository>,
+    source_id: String,
+    redmine_base_url: String,
+    in_progress_status_ids: Vec<u64>,
+    team: Vec<redmine_nextcloud_sync::domain::TeamMember>,
+    colors: redmine_nextcloud_sync::calendar::ColorPalette,
+    timezone: chrono_tz::Tz,
 }
 
-fn build_redmine(config: &Config) -> Result<RedmineClient> {
-    let api_key = read_secret(&config.redmine.api_key_env)?;
-    let timeout = std::time::Duration::from_secs(config.service.request_timeout_seconds);
-    Ok(RedmineClient::new(
-        &config.redmine,
-        api_key,
-        timeout,
-        config.service.max_parallel_requests,
-        config.service.ca_file.as_deref(),
-    )?)
+impl Application {
+    /// Builds the clients a command actually needs. `needs_caldav` gates the
+    /// Nextcloud secret and client; the state database is opened only when
+    /// `open_state` is true (never for dry runs or Redmine-only commands).
+    fn from_config(config: &Config, open_state: bool) -> Result<Self> {
+        let timeout = std::time::Duration::from_secs(config.service.request_timeout_seconds);
+        let redmine = redmine_nextcloud_sync::bootstrap::redmine_client(config)?;
+        // One-shot commands always need the calendar; Redmine-only commands
+        // never reach this constructor.
+        let caldav = Some(redmine_nextcloud_sync::bootstrap::caldav_client(config)?);
+        let state = open_state
+            .then(|| StateRepository::open(&config.service.state_path))
+            .transpose()?;
+        Ok(Self {
+            redmine,
+            caldav,
+            state,
+            source_id: config.service.source_id.clone(),
+            redmine_base_url: config.redmine.base_url.as_str().to_owned(),
+            in_progress_status_ids: config.redmine.in_progress_status_ids.clone(),
+            team: config.team_members(),
+            colors: config.color_palette(),
+            timezone: config.service.timezone,
+        })
+    }
 }
 
-fn build_caldav(config: &Config) -> Result<CalDavClient> {
-    let app_password = read_secret(&config.nextcloud.app_password_env)?;
-    Ok(CalDavClient::new(
-        &config.nextcloud,
-        &config.service,
-        &app_password,
-        std::time::Duration::from_secs(config.service.request_timeout_seconds),
-        config.service.ca_file.as_deref(),
-    )?)
-}
+async fn sync_once(app: &Application, dry_run: bool) -> Result<()> {
+    let caldav = app
+        .caldav
+        .as_ref()
+        .context("sync requires the Nextcloud client")?;
+    let state = app
+        .state
+        .as_ref()
+        .context("sync requires the state database")?;
 
-async fn sync_once(config: &Config, dry_run: bool) -> Result<()> {
-    let redmine = build_redmine(config)?;
-    let caldav = build_caldav(config)?;
-    let state = if dry_run {
-        StateRepository::open_read_only(&config.service.state_path)?
-    } else {
-        StateRepository::open(&config.service.state_path)?
-    };
-
-    let issues = redmine.fetch_active_issues().await?;
-    let team = config.team_members();
-    let colors = config.color_palette();
+    let issues = app.redmine.fetch_active_issues().await?;
     let dtstamp = chrono::Utc::now();
     let params = RunParams {
-        source_id: &config.service.source_id,
-        redmine_base_url: config.redmine.base_url.as_str(),
+        source_id: &app.source_id,
+        redmine_base_url: &app.redmine_base_url,
         issues: &issues,
-        team: &team,
-        in_progress_status_ids: &config.redmine.in_progress_status_ids,
-        today: dtstamp.with_timezone(&config.service.timezone).date_naive(),
-        colors: &colors,
+        team: &app.team,
+        in_progress_status_ids: &app.in_progress_status_ids,
+        today: dtstamp.with_timezone(&app.timezone).date_naive(),
+        colors: &app.colors,
         dry_run,
         dtstamp,
     };
 
-    let outcome = run_sync_once(&params, &caldav, &state).await?;
+    let outcome = run_sync_once(&params, caldav, state).await?;
 
     if dry_run {
         println!("Dry-run plan (no writes performed):");
@@ -169,15 +192,16 @@ async fn sync_once(config: &Config, dry_run: bool) -> Result<()> {
     Ok(())
 }
 
-async fn check(config: &Config, write_test: bool) -> Result<()> {
-    let redmine = build_redmine(config)?;
-    let caldav = build_caldav(config)?;
-    let _state = StateRepository::open(&config.service.state_path)?;
+async fn check(app: &Application, write_test: bool) -> Result<()> {
+    let caldav = app
+        .caldav
+        .as_ref()
+        .context("check requires the Nextcloud client")?;
 
     println!("configuration: ok");
     println!("secrets: api_key=[REDACTED] app_password=[REDACTED]");
 
-    match redmine.fetch_issue_statuses().await {
+    match app.redmine.fetch_issue_statuses().await {
         Ok(statuses) => println!("redmine: reachable, {} statuses visible", statuses.len()),
         Err(error) => bail!("redmine check failed: {error}"),
     }
@@ -187,24 +211,16 @@ async fn check(config: &Config, write_test: bool) -> Result<()> {
         Err(error) => bail!("nextcloud calendar check failed: {error}"),
     }
 
-    println!(
-        "state database: ok ({})",
-        config.service.state_path.display()
-    );
     if write_test {
         let check_id = uuid::Uuid::new_v4();
         let uid = format!(
             "rm-{}-check-test-{}@redmine-nextcloud-sync",
-            config.service.source_id, check_id
+            app.source_id, check_id
         );
-        let name = format!(
-            "rm-{}-check-test-{}.ics",
-            config.service.source_id,
-            check_id.simple()
-        );
+        let name = format!("rm-{}-check-test-{}.ics", app.source_id, check_id.simple());
         let ics = format!(
             "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//ALT Team//redmine-nextcloud-sync//RU\r\nBEGIN:VEVENT\r\nUID:{uid}\r\nDTSTAMP:20260101T000000Z\r\nDTSTART;VALUE=DATE:20260101\r\nDTEND;VALUE=DATE:20260102\r\nSUMMARY:redmine-nextcloud-sync write test\r\nTRANSP:TRANSPARENT\r\nX-SYNC-OWNER:redmine-nextcloud-sync\r\nX-REDMINE-SOURCE-ID:{}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
-            config.service.source_id
+            app.source_id
         );
         match caldav.create_resource(&name, &ics).await {
             Ok(etag) => {
@@ -223,8 +239,7 @@ async fn check(config: &Config, write_test: bool) -> Result<()> {
     Ok(())
 }
 
-async fn list_redmine_statuses(config: &Config) -> Result<()> {
-    let redmine = build_redmine(config)?;
+async fn list_redmine_statuses(redmine: RedmineClient) -> Result<()> {
     let statuses = redmine.fetch_issue_statuses().await?;
     println!("{:<6} {:<24} Closing", "ID", "Name");
     for status in statuses {
@@ -233,8 +248,7 @@ async fn list_redmine_statuses(config: &Config) -> Result<()> {
     Ok(())
 }
 
-async fn list_active_assignees(config: &Config) -> Result<()> {
-    let redmine = build_redmine(config)?;
+async fn list_active_assignees(redmine: RedmineClient) -> Result<()> {
     let issues = redmine.fetch_active_issues().await?;
     let mut assignees: std::collections::BTreeMap<u64, String> = std::collections::BTreeMap::new();
     for issue in &issues {
