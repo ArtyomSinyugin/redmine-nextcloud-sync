@@ -1,56 +1,16 @@
 //! Integration tests for the CalDAV client using wiremock.
 #![allow(clippy::doc_markdown)]
 
-use std::time::Duration;
+mod support;
 
-use redmine_nextcloud_sync::config::{NextcloudConfig, ServiceConfig};
-use redmine_nextcloud_sync::nextcloud::{EntityTag, caldav::CalDavClient};
-use url::Url;
+use redmine_nextcloud_sync::error::Error;
+use redmine_nextcloud_sync::nextcloud::EntityTag;
 use wiremock::matchers::{header, method, path_regex};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const OWNED_PAYLOAD: &str = "BEGIN:VCALENDAR\r\nX-REDMINE-SOURCE-ID:alt-orchestra\r\nX-SYNC-OWNER:redmine-nextcloud-sync\r\nEND:VCALENDAR\r\n";
 
-fn service_config() -> ServiceConfig {
-    ServiceConfig {
-        source_id: "alt-orchestra".to_owned(),
-        timezone: chrono_tz::Tz::Europe__Moscow,
-        poll_interval_seconds: 120,
-        request_timeout_seconds: 20,
-        max_parallel_requests: 4,
-        state_path: std::path::PathBuf::from("/tmp/state.sqlite3"),
-        listen_address: "127.0.0.1:9187".to_owned(),
-        dry_run: false,
-        development_allow_http: true,
-        ca_file: None,
-    }
-}
-
-fn nextcloud_config(server_url: &str) -> NextcloudConfig {
-    NextcloudConfig {
-        calendar_url: Url::parse(&format!(
-            "{server_url}/remote.php/dav/calendars/redmine-sync/team/"
-        ))
-        .expect("valid URL"),
-        username: "redmine-sync".to_owned(),
-        app_password_env: "NEXTCLOUD_APP_PASSWORD".to_owned(),
-    }
-}
-
-fn client(server_url: &str) -> CalDavClient {
-    let nc = nextcloud_config(server_url);
-    CalDavClient::new(
-        &nc,
-        &service_config(),
-        "test-password",
-        Duration::from_secs(10),
-        None,
-    )
-    .expect("client must build")
-}
-
-/// Every DAV request the client sends must carry Basic Auth credentials.
-const AUTH: &str = "Basic cmVkbWluZS1zeW5jOnRlc3QtcGFzc3dvcmQ=";
+use support::{CALDAV_AUTH as AUTH, caldav_client as client};
 
 fn etag(raw: &str) -> EntityTag {
     EntityTag::parse(raw).expect("valid tag in test")
@@ -279,13 +239,18 @@ async fn not_found_returns_protocol_error() {
 fn is_managed_name_is_strict() {
     let client = client("http://127.0.0.1:1");
 
-    assert!(client.is_managed_name("rm-alt-orchestra-issue-381.ics"));
-    assert!(client.is_managed_name("rm-alt-orchestra-summary-17.ics"));
-    assert!(!client.is_managed_name("manual-meeting.ics"));
-    assert!(!client.is_managed_name("rm-other-source-issue-1.ics"));
-    // Prefix-only matches are not canonical managed names.
-    assert!(!client.is_managed_name("rm-alt-orchestra-issue-381-copy.ics"));
-    assert!(!client.is_managed_name("rm-alt-orchestra-issue-381x.ics"));
+    let cases = [
+        ("rm-alt-orchestra-issue-381.ics", true),
+        ("rm-alt-orchestra-summary-17.ics", true),
+        ("manual-meeting.ics", false),
+        ("rm-other-source-issue-1.ics", false),
+        // Prefix-only matches are not canonical managed names.
+        ("rm-alt-orchestra-issue-381-copy.ics", false),
+        ("rm-alt-orchestra-issue-381x.ics", false),
+    ];
+    for (name, expected) in cases {
+        assert_eq!(client.is_managed_name(name), expected, "case: {name}");
+    }
 }
 
 #[tokio::test]
@@ -295,27 +260,18 @@ async fn refuses_unmanaged_name_and_unowned_payload_without_network_access() {
     let unmanaged = client
         .delete_resource("manual-meeting.ics", &etag("\"etag\""))
         .await;
-    assert!(matches!(
-        unmanaged,
-        Err(redmine_nextcloud_sync::error::Error::CalDavConflict(_))
-    ));
+    assert!(matches!(unmanaged, Err(Error::CalDavConflict(_))));
 
     // A prefix-only name (trailing garbage) is not canonical: refused without network.
     let garbage = client
         .delete_resource("rm-alt-orchestra-issue-381-copy.ics", &etag("\"etag\""))
         .await;
-    assert!(matches!(
-        garbage,
-        Err(redmine_nextcloud_sync::error::Error::CalDavConflict(_))
-    ));
+    assert!(matches!(garbage, Err(Error::CalDavConflict(_))));
 
     let unowned = client
         .create_resource("rm-alt-orchestra-issue-381.ics", "BEGIN:VCALENDAR")
         .await;
-    assert!(matches!(
-        unowned,
-        Err(redmine_nextcloud_sync::error::Error::CalDavConflict(_))
-    ));
+    assert!(matches!(unowned, Err(Error::CalDavConflict(_))));
     assert!(!format!("{client:?}").contains("test-password"));
 }
 
@@ -566,7 +522,7 @@ async fn update_conflict_retries_with_fresh_etag_and_auth() {
 async fn conflict_statuses_map_to_caldav_conflict() {
     let path = "/remote.php/dav/calendars/redmine-sync/team/rm-alt-orchestra-issue-381.ics";
 
-    for status in [409, 412] {
+    for status in [409u16, 412] {
         let server = MockServer::start().await;
         // PUT fails with the conflict status; the 412 recovery PROPFIND also
         // conflicts, so no other request may succeed.
@@ -590,10 +546,7 @@ async fn conflict_statuses_map_to_caldav_conflict() {
             )
             .await;
         assert!(
-            matches!(
-                result,
-                Err(redmine_nextcloud_sync::error::Error::CalDavConflict(_))
-            ),
+            matches!(result, Err(Error::CalDavConflict(_))),
             "status {status}: expected CalDavConflict, got {result:?}"
         );
     }

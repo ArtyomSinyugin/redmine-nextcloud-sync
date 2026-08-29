@@ -1,0 +1,158 @@
+//! Shared fixtures and builders for the integration test suite.
+#![allow(dead_code)]
+
+use std::time::Duration;
+
+use chrono::{NaiveDate, TimeZone, Utc};
+use redmine_nextcloud_sync::{
+    calendar::ColorPalette,
+    config::{NextcloudConfig, RedmineConfig, ServiceConfig},
+    domain::{Issue, Reference, TeamMember},
+    nextcloud::caldav::CalDavClient,
+};
+use url::Url;
+
+pub const SOURCE: &str = "alt-orchestra";
+/// Basic Auth header for `redmine-sync:test-password` (caldav tests).
+pub const CALDAV_AUTH: &str = "Basic cmVkbWluZS1zeW5jOnRlc3QtcGFzc3dvcmQ=";
+
+pub fn service_config() -> ServiceConfig {
+    ServiceConfig {
+        source_id: SOURCE.to_owned(),
+        timezone: chrono_tz::Tz::Europe__Moscow,
+        poll_interval_seconds: 120,
+        request_timeout_seconds: 20,
+        max_parallel_requests: 4,
+        state_path: std::path::PathBuf::from("/tmp/state.sqlite3"),
+        listen_address: "127.0.0.1:9187".to_owned(),
+        dry_run: false,
+        development_allow_http: true,
+        ca_file: None,
+    }
+}
+
+pub fn nextcloud_config(server_url: &str) -> NextcloudConfig {
+    NextcloudConfig {
+        calendar_url: Url::parse(&format!(
+            "{server_url}/remote.php/dav/calendars/redmine-sync/team/"
+        ))
+        .expect("valid URL"),
+        username: "redmine-sync".to_owned(),
+        app_password_env: "NEXTCLOUD_APP_PASSWORD".to_owned(),
+    }
+}
+
+pub fn redmine_config(server_url: &str) -> RedmineConfig {
+    RedmineConfig {
+        base_url: format!("{server_url}/").parse().expect("valid URL"),
+        api_key_env: "REDMINE_API_KEY".to_owned(),
+        project_ids: vec![12],
+        in_progress_status_ids: vec![3],
+        page_size: 100,
+    }
+}
+
+/// CalDAV client authenticated with `redmine-sync:test-password`.
+pub fn caldav_client(server_url: &str) -> CalDavClient {
+    CalDavClient::new(
+        &nextcloud_config(server_url),
+        &service_config(),
+        "test-password",
+        Duration::from_secs(10),
+        None,
+    )
+    .expect("client must build")
+}
+
+/// Redmine client authenticated with `key`.
+pub fn redmine_client(server_url: &str) -> redmine_nextcloud_sync::redmine::Client {
+    redmine_nextcloud_sync::redmine::Client::new(
+        &redmine_config(server_url),
+        "key".to_owned(),
+        Duration::from_secs(10),
+        4,
+        None,
+    )
+    .expect("client must build")
+}
+
+pub fn colors() -> ColorPalette {
+    ColorPalette {
+        free: "#607D8B".into(),
+        low: "#43A047".into(),
+        normal: "#F9A825".into(),
+        high: "#E53935".into(),
+        overdue: "#000000".into(),
+    }
+}
+
+pub fn reference(id: u64, name: &str) -> Reference {
+    Reference {
+        id,
+        name: name.to_owned(),
+    }
+}
+
+/// An issue with a single due date in July 2026.
+pub fn issue(id: u64, assignee: Option<u64>, due_day: Option<u32>) -> Issue {
+    Issue {
+        id,
+        project: reference(12, "P"),
+        status: reference(3, "В работе"),
+        assigned_to: assignee.map(|id| reference(id, "A")),
+        start_date: None,
+        due_date: due_day.and_then(|day| NaiveDate::from_ymd_opt(2026, 7, day)),
+        updated_on: Utc
+            .with_ymd_and_hms(2026, 7, 20, 10, 0, 0)
+            .single()
+            .expect("valid timestamp"),
+    }
+}
+
+pub fn team() -> Vec<TeamMember> {
+    vec![TeamMember {
+        redmine_user_id: 17,
+        display_name: "Иван Иванов".into(),
+        enabled: true,
+    }]
+}
+
+/// Minimal owned VEVENT payload for a managed resource name.
+pub fn owned_payload(uid: &str) -> String {
+    format!(
+        "BEGIN:VCALENDAR\r\nUID:{uid}@redmine-nextcloud-sync\r\nX-SYNC-OWNER:redmine-nextcloud-sync\r\nX-REDMINE-SOURCE-ID:{SOURCE}\r\nEND:VCALENDAR"
+    )
+}
+
+/// XML-escape for embedding into a text element.
+pub fn xml_escape(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+/// A `calendar-query` REPORT listing of the given resource names (ETag + full calendar-data).
+pub fn listing_response(names: &[&str]) -> wiremock::ResponseTemplate {
+    use std::fmt::Write;
+    let mut body =
+        String::from("<?xml version=\"1.0\" encoding=\"utf-8\"?><d:multistatus xmlns:d=\"DAV:\">");
+    body.push_str("<d:response><d:href>/remote.php/dav/calendars/redmine-sync/team/</d:href>");
+    body.push_str(
+        "<d:propstat><d:prop><d:getetag>\"cal\"</d:getetag></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>",
+    );
+    for name in names {
+        let _ = write!(
+            body,
+            "<d:response><d:href>/remote.php/dav/calendars/redmine-sync/team/{name}</d:href>"
+        );
+        let data = xml_escape(&owned_payload(name.trim_end_matches(".ics")));
+        let _ = write!(
+            body,
+            "<d:propstat><d:prop><d:getetag>\"e1\"</d:getetag><d:getcontenttype>text/calendar</d:getcontenttype><c:calendar-data xmlns:c=\"urn:ietf:params:xml:ns:caldav\">{data}</c:calendar-data></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>",
+        );
+    }
+    body.push_str("</d:multistatus>");
+    wiremock::ResponseTemplate::new(207)
+        .insert_header("Content-Type", "application/xml; charset=utf-8")
+        .set_body_string(body)
+}

@@ -6,91 +6,25 @@
 //!
 //! Each sync run gets its own mock server so request expectations are unambiguous.
 
-use std::time::Duration;
+mod support;
 
 use chrono::{NaiveDate, TimeZone, Utc};
 use redmine_nextcloud_sync::{
-    calendar::ColorPalette,
-    config::{NextcloudConfig, ServiceConfig},
-    domain::{Issue, Reference, TeamMember},
-    nextcloud::caldav::CalDavClient,
+    domain::Issue,
     state::StateRepository,
     sync::runner::{OwnedRunParams, run_sync_once},
 };
-use url::Url;
 use wiremock::matchers::{body_string_contains, header, method};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const SOURCE: &str = "alt-orchestra";
 
-fn service_config() -> ServiceConfig {
-    ServiceConfig {
-        source_id: SOURCE.to_owned(),
-        timezone: chrono_tz::Tz::Europe__Moscow,
-        poll_interval_seconds: 120,
-        request_timeout_seconds: 20,
-        max_parallel_requests: 4,
-        state_path: std::path::PathBuf::from("/tmp/state.sqlite3"),
-        listen_address: "127.0.0.1:9187".to_owned(),
-        dry_run: false,
-        development_allow_http: true,
-        ca_file: None,
-    }
-}
-
-fn client(server_url: &str) -> CalDavClient {
-    let nc = NextcloudConfig {
-        calendar_url: Url::parse(&format!(
-            "{server_url}/remote.php/dav/calendars/redmine-sync/team/"
-        ))
-        .expect("valid URL"),
-        username: "redmine-sync".to_owned(),
-        app_password_env: "NEXTCLOUD_APP_PASSWORD".to_owned(),
-    };
-    CalDavClient::new(&nc, &service_config(), "pw", Duration::from_secs(10), None)
-        .expect("client must build")
-}
-
-fn colors() -> ColorPalette {
-    ColorPalette {
-        free: "#607D8B".into(),
-        low: "#43A047".into(),
-        normal: "#F9A825".into(),
-        high: "#E53935".into(),
-        overdue: "#000000".into(),
-    }
-}
+use support::{
+    caldav_client as client, colors, issue as support_issue, listing_response, owned_payload, team,
+};
 
 fn issue(id: u64, assignee: u64, due_day: u32) -> Issue {
-    Issue {
-        id,
-        project: Reference {
-            id: 12,
-            name: "P".into(),
-        },
-        status: Reference {
-            id: 3,
-            name: "В работе".into(),
-        },
-        assigned_to: Some(Reference {
-            id: assignee,
-            name: "A".into(),
-        }),
-        start_date: None,
-        due_date: Some(NaiveDate::from_ymd_opt(2026, 7, due_day).expect("date")),
-        updated_on: Utc
-            .with_ymd_and_hms(2026, 7, 20, 10, 0, 0)
-            .single()
-            .expect("ts"),
-    }
-}
-
-fn team() -> Vec<TeamMember> {
-    vec![TeamMember {
-        redmine_user_id: 17,
-        display_name: "Иван Иванов".into(),
-        enabled: true,
-    }]
+    support_issue(id, Some(assignee), Some(due_day))
 }
 
 fn params(issues: Vec<Issue>) -> OwnedRunParams {
@@ -110,42 +44,6 @@ fn params(issues: Vec<Issue>) -> OwnedRunParams {
     }
 }
 
-/// XML-escape for embedding into a text element.
-fn xml_escape(text: &str) -> String {
-    text.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-}
-
-/// A `calendar-query` REPORT listing of the given resource names (ETag + full calendar-data).
-fn listing_response(names: &[&str]) -> ResponseTemplate {
-    let mut body =
-        String::from("<?xml version=\"1.0\" encoding=\"utf-8\"?><d:multistatus xmlns:d=\"DAV:\">");
-    body.push_str("<d:response><d:href>/remote.php/dav/calendars/redmine-sync/team/</d:href>");
-    body.push_str(
-        "<d:propstat><d:prop><d:getetag>\"cal\"</d:getetag></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>",
-    );
-    for name in names {
-        use std::fmt::Write;
-        let _ = write!(
-            body,
-            "<d:response><d:href>/remote.php/dav/calendars/redmine-sync/team/{name}</d:href>"
-        );
-        let data = xml_escape(&format!(
-            "BEGIN:VCALENDAR\r\nUID:{}@redmine-nextcloud-sync\r\nX-SYNC-OWNER:redmine-nextcloud-sync\r\nX-REDMINE-SOURCE-ID:{SOURCE}\r\nEND:VCALENDAR",
-            name.trim_end_matches(".ics")
-        ));
-        let _ = write!(
-            body,
-            "<d:propstat><d:prop><d:getetag>\"e1\"</d:getetag><d:getcontenttype>text/calendar</d:getcontenttype><c:calendar-data xmlns:c=\"urn:ietf:params:xml:ns:caldav\">{data}</c:calendar-data></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>",
-        );
-    }
-    body.push_str("</d:multistatus>");
-    ResponseTemplate::new(207)
-        .insert_header("Content-Type", "application/xml; charset=utf-8")
-        .set_body_string(body)
-}
-
 async fn mount_listing(server: &MockServer, names: &[&str]) {
     Mock::given(method("REPORT"))
         .and(header("Depth", "1"))
@@ -158,10 +56,8 @@ async fn mount_listing(server: &MockServer, names: &[&str]) {
 async fn mount_owned_get(server: &MockServer, name: &str) {
     Mock::given(method("GET"))
         .respond_with(
-            ResponseTemplate::new(200).set_body_string(format!(
-                "BEGIN:VCALENDAR\r\nUID:{}@redmine-nextcloud-sync\r\nX-SYNC-OWNER:redmine-nextcloud-sync\r\nX-REDMINE-SOURCE-ID:{SOURCE}\r\nEND:VCALENDAR",
-                name.trim_end_matches(".ics")
-            )),
+            ResponseTemplate::new(200)
+                .set_body_string(owned_payload(name.trim_end_matches(".ics"))),
         )
         .mount(server)
         .await;

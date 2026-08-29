@@ -10,21 +10,13 @@
 //! test uses two independent mock servers (one per page) to prove the client
 //! actually overlaps requests.
 
-use std::time::Duration;
+mod support;
 
-use redmine_nextcloud_sync::config::RedmineConfig;
+use std::time::Duration;
 use wiremock::matchers::{method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-fn config(server_url: &str) -> RedmineConfig {
-    RedmineConfig {
-        base_url: format!("{server_url}/").parse().expect("valid URL"),
-        api_key_env: "REDMINE_API_KEY".to_owned(),
-        project_ids: vec![12],
-        in_progress_status_ids: vec![3],
-        page_size: 100,
-    }
-}
+use support::redmine_config as config;
 
 fn issues_page(offset: u64, total: u64) -> ResponseTemplate {
     // `total` issues of 100 per page: the last (possibly partial) page carries
@@ -89,14 +81,7 @@ async fn multi_page_snapshot_uses_bounded_concurrency() {
 
     let started = std::time::Instant::now();
     // Run both pages concurrently through the real client's fetch_issues_page.
-    let first_client = redmine_nextcloud_sync::redmine::Client::new(
-        &config(&first_server.uri()),
-        "key".to_owned(),
-        Duration::from_secs(10),
-        4,
-        None,
-    )
-    .expect("client must build");
+    let first_client = support::redmine_client(&first_server.uri());
     let second_client = redmine_nextcloud_sync::redmine::Client::new(
         &second_config,
         "key".to_owned(),
@@ -133,14 +118,7 @@ async fn single_page_snapshot_performs_one_request() {
         .mount(&server)
         .await;
 
-    let client = redmine_nextcloud_sync::redmine::Client::new(
-        &config(&server.uri()),
-        "key".to_owned(),
-        Duration::from_secs(10),
-        4,
-        None,
-    )
-    .expect("client must build");
+    let client = support::redmine_client(&server.uri());
 
     client
         .fetch_active_issues()
