@@ -70,3 +70,27 @@ calendar            fastest       │ slowest       │ median        │ mean  
 
 `reconciliation_large` (100k объектов) ≈ 1.8 с — подтверждает необходимость
 линейного reconcile (этап 7).
+
+## Результаты после оптимизаций (итог этапа 13)
+
+```text
+workload            fastest       │ slowest       │ median        │ mean          │ iters
+├─ workload_large   21.13 ms      │ 30.89 ms      │ 21.65 ms      │ 22.28 ms      │ 100
+├─ workload_medium  1.638 ms      │ 1.923 ms      │ 1.679 ms      │ 1.693 ms      │ 100
+╰─ workload_small   17.87 µs      │ 22.94 µs      │ 18.22 µs      │ 18.37 µs      │ 100
+
+reconciliation      fastest       │ slowest       │ median        │ mean          │ iters
+├─ reconciliation_large   550.3 ms│ 693.7 ms      │ 563.9 ms      │ 567.1 ms      │ 100
+├─ reconciliation_medium  51.49 ms│ 66.69 ms      │ 53.09 ms      │ 53.68 ms      │ 100
+╰─ reconciliation_small   613 µs  │ 716.7 µs      │ 646.1 µs      │ 649.3 µs      │ 100
+
+calendar            fastest       │ slowest       │ median        │ mean          │ iters
+├─ build_task_spec    1.121 µs    │ 11.17 µs      │ 1.182 µs      │ 1.33 µs       │ 100
+├─ render_task_event  7.864 µs    │ 30.8 µs       │ 8.465 µs      │ 8.88 µs       │ 100
+╰─ spec_fingerprint   1.181 µs    │ 4.628 µs      │ 1.201 µs      │ 1.249 µs      │ 100
+```
+
+`reconciliation_large`: 1.834 s → 564 ms (×3.3). `calendar-query REPORT` и
+bounded-конкурентная пагинация Redmine не являются узким местом на типовых
+размерах, поэтому этапы 9–10 (incremental DAV / incremental Redmine)
+пропущены по их же предусловию — измеренной потребности нет.

@@ -3,19 +3,22 @@
 ```text
 Redmine REST API (read-only)
        │  GET /issues.json, /issue_statuses.json
-       │  X-Redmine-API-Key, полная пагинация
+       │  X-Redmine-API-Key; конкурентные запросы (project, status),
+       │  страницы каждого запроса — bounded concurrency
        ▼
 redmine-nextcloud-sync
-       ├── расчёт WIP (free/low/normal/high) по всем проектам
-       ├── просрочка: due_date < today (today — в часовом поясе конфигурации)
-       ├── построение iCalendar (icalendar, RFC 5545 + COLOR из RFC 7986)
-       ├── SQLite: managed_objects + sync_runs (rusqlite, WAL)
-       │   └── instance lock file: только один писатель
-       ├── desired-state reconciliation: живой CalDAV listing — источник
+       ├── один WorkloadSnapshot за цикл: WIP (free/low/normal/high) по всем
+       │   проектам + просрочка (due_date < today в часовом поясе конфигурации)
+       ├── desired state: EventSpec с fingerprint; ICS рендерится лениво,
+       │   только для изменяемых объектов (RFC 5545 + COLOR из RFC 7986)
+       ├── SQLite: managed_objects + sync_runs (rusqlite, WAL), изменения —
+       │   одной транзакцией; instance lock file: только один писатель
+       ├── desired-state reconciliation O(n): живой CalDAV listing — источник
        │   истины о существовании, SQLite — кэш метаданных (ETag/hash/sequence)
        └── HTTP loopback: /health/live, /health/ready, /metrics
        ▼
 Nextcloud Calendar (CalDAV, только управляемые ресурсы rm-{source_id}-*)
+       ▲  один calendar-query REPORT за цикл: href + ETag + полное содержимое
 ```
 
 ## Модули
@@ -32,6 +35,22 @@ Nextcloud Calendar (CalDAV, только управляемые ресурсы r
 | `daemon` | poll loop с jitter и backoff, graceful shutdown, метрики |
 | `http` | axum: liveness, readiness, Prometheus text format |
 | `net` | общий транспорт: CA-файл, retryable статусы, backoff, Retry-After (seconds и HTTP-date) |
+
+## Пайплайн цикла
+
+```text
+1. today — один раз в часовом поясе конфигурации;
+2. Redmine: запросы (project, status) конкурентно; страницы каждого запроса —
+   одним bounded-concurrency-проходом; дедупликация по issue.id;
+3. один WorkloadSnapshot: уровни, просрочка, диагностика (не пересчитывается);
+4. desired state: события задач + ежедневные сводки (fingerprint до сериализации);
+5. Nextcloud: один calendar-query REPORT (без N+1-запросов);
+6. reconciliation O(n) по имени ресурса и ключу (kind, id): план create/update/delete;
+7. SQLite: apply_batch — все изменения одной транзакцией вместе с sync_runs.
+```
+
+Повторный цикл без изменений: 0 `PUT`/`DELETE` (fingerprint не меняется,
+`DTSTAMP`/`SEQUENCE` обновляются только при реальном изменении содержимого).
 
 ## Ключевые инварианты
 
