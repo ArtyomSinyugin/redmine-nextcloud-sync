@@ -72,9 +72,8 @@ pub fn plan_desired_events(
     input: &PlanInput<'_>,
     snapshot: &WorkloadSnapshot,
 ) -> Vec<DesiredEvent> {
-    // Index issues by id so task events can be rebuilt with their assignee's level.
-    let issues_by_id: std::collections::HashMap<u64, &Issue> =
-        input.issues.iter().map(|issue| (issue.id, issue)).collect();
+    // Task events are resolved through the snapshot's one-pass issue index.
+    let issues = input.issues;
 
     let mut desired: Vec<DesiredEvent> = Vec::new();
 
@@ -114,9 +113,10 @@ pub fn plan_desired_events(
 
         // One task event per active issue that has a valid date range.
         for &issue_id in &member_workload.active_issue_ids {
-            let Some(issue) = issues_by_id.get(&issue_id) else {
+            let Some(&position) = snapshot.issue_index.by_id.get(&issue_id) else {
                 continue;
             };
+            let issue = &issues[position];
             let overdue = is_overdue(issue, input.today, input.in_progress_status_ids);
             let task_ctx = RenderContext {
                 source_id: input.source_id,
