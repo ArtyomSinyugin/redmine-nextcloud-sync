@@ -79,7 +79,7 @@ async fn main() -> Result<()> {
         // Redmine-only commands need neither the Nextcloud secret nor the state DB.
         Command::ListRedmineStatuses => {
             list_redmine_statuses(redmine_nextcloud_sync::bootstrap::redmine_client(&config)?)
-                .await?
+                .await?;
         }
         Command::ListActiveAssignees => {
             list_active_assignees(redmine_nextcloud_sync::bootstrap::redmine_client(&config)?)
@@ -118,7 +118,6 @@ impl Application {
     /// Nextcloud secret and client; the state database is opened only when
     /// `open_state` is true (never for dry runs or Redmine-only commands).
     fn from_config(config: &Config, open_state: bool) -> Result<Self> {
-        let timeout = std::time::Duration::from_secs(config.service.request_timeout_seconds);
         let redmine = redmine_nextcloud_sync::bootstrap::redmine_client(config)?;
         // One-shot commands always need the calendar; Redmine-only commands
         // never reach this constructor.

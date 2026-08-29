@@ -83,6 +83,11 @@ impl Client {
     /// Returns [`Error::RedmineAuthentication`], [`Error::RedmineRequest`],
     /// [`Error::RedmineUnexpectedStatus`], [`Error::RedmineIncompleteSnapshot`]
     /// or [`Error::RedmineProtocol`].
+    ///
+    /// # Panics
+    ///
+    /// Only if the internal semaphore is closed, which cannot happen: it lives
+    /// for the duration of this call and is never explicitly closed.
     pub async fn fetch_active_issues(&self) -> Result<Vec<Issue>, Error> {
         // When `project_ids` is empty the spec allows all visible projects; a
         // single query without `project_id` covers that case.

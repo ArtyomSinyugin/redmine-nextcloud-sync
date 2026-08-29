@@ -60,13 +60,17 @@ Nextcloud. Redmine остаётся единственным источнико�
   - удаление: `DELETE` с `If-Match: "<etag>"`; аналогичный retry на 412;
   - типизированный разбор XML `207 Multi-Status` через Serde/quick-xml с
     декодированием entities и учётом статуса `propstat`;
-  - защита владения: клиент принимает только ресурсы с префиксом
-    `rm-{source_id}-`, а PUT требует оба внутренних маркера владельца;
+  - защита владения: клиент принимает только строго канонические имена
+    `rm-{source_id}-{issue|summary}-{id}.ics` (хвосты вроде `-copy.ics`
+    отклоняются), PUT/DELETE требуют UID и оба внутренних маркера владельца;
+    ручное изменение своего события (дрейф ETag) обнаруживается и объект
+    перезаписывается, чужие объекты не изменяются никогда;
   - запрет redirects между origin; HTTPS по умолчанию;
   - повторные попытки для `429`, `502`, `503`, `504` и сетевых ошибок;
   - `401`/`403` → `NextcloudAuthentication` без повторов;
-  - mock-тесты на wiremock: PROPFIND Depth 0/1, PUT create/update, DELETE,
-    ETag conflict retry, аутентификация, 404, ownership guard;
+  - mock-тесты на wiremock: PROPFIND Depth 0, calendar-query REPORT,
+    PUT create/update, DELETE, ETag conflict retry, аутентификация, 404,
+    ownership guard;
 - локальное состояние в SQLite (`rusqlite`, встроенные миграции по
   `PRAGMA user_version`): таблица управляемых объектов с payload hash, ETag и
   SEQUENCE, журнал запусков `sync_runs`; WAL, `busy_timeout`, создание каталога
@@ -99,7 +103,9 @@ Nextcloud. Redmine остаётся единственным источнико�
 - упаковка для ALT Linux: systemd unit с hardening, sysusers.d, tmpfiles.d,
   пример `/etc/sysconfig` (секреты, `0600`), RPM spec; документация в `docs/`.
 
-Helm-чарт (этап 8) будет добавлен следующим этапом.
+Helm-чарт для Kubernetes находится в каталоге `chart/` (базовый чарт с
+ConfigMap, Secret, Deployment и Service; образы берутся исключительно из
+`registry.altlinux.org`).
 
 ## Проверка
 
