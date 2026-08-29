@@ -124,7 +124,11 @@ fn build_clients(
 
 async fn sync_once(config: &Config, dry_run: bool) -> Result<()> {
     let (redmine, caldav, _, _) = build_clients(config)?;
-    let state = StateRepository::open(&config.service.state_path)?;
+    let state = if dry_run {
+        StateRepository::open_read_only(&config.service.state_path)?
+    } else {
+        StateRepository::open(&config.service.state_path)?
+    };
 
     let issues = redmine.fetch_active_issues().await?;
     let tz_name = config.service.timezone.to_string();
@@ -170,13 +174,7 @@ async fn sync_once(config: &Config, dry_run: bool) -> Result<()> {
             "  create={} update={} delete={}",
             outcome.created, outcome.updated, outcome.deleted
         );
-        let snapshot = redmine_nextcloud_sync::domain::calculate_workload(
-            &params.issues,
-            &team,
-            &config.redmine.in_progress_status_ids,
-            today,
-        );
-        for member in &snapshot.members {
+        for member in &outcome.workload.members {
             println!(
                 "  member {} {}: active={} overdue={} load={:?}",
                 member.member.redmine_user_id,

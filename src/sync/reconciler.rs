@@ -5,16 +5,15 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::{nextcloud::multistatus::Resource, state::ManagedObject};
+use crate::{error::Error, nextcloud::multistatus::Resource, state::ManagedObject};
 
 use super::planner::{DesiredEvent, PlannedDelete, SyncPlan};
 
 struct CurrentObject {
-    name: String,
     kind: String,
     object_id: String,
     payload_hash: Option<String>,
-    etag: Option<String>,
+    sequence: u32,
 }
 
 /// Reconciles the desired events against what is currently present.
@@ -26,70 +25,44 @@ struct CurrentObject {
 /// * `current` — objects observed in the calendar (`PROPFIND Depth 1`); the caller
 ///   should pass only entries whose name carries this service's managed prefix.
 /// * `state` — reliable rows from SQLite.
-#[must_use]
 pub fn reconcile(
     source_id: &str,
-    desired: &[DesiredEvent],
+    desired: Vec<DesiredEvent>,
     current: &[Resource],
     state: &[ManagedObject],
-) -> SyncPlan {
+) -> Result<SyncPlan, Error> {
     let prefix = format!("rm-{source_id}-");
-
+    let state_by_name: HashMap<&str, &ManagedObject> = state
+        .iter()
+        .filter(|row| row.source_id == source_id)
+        .map(|row| (resource_name_from_href(&row.href), row))
+        .collect();
     let mut current_by_name: HashMap<String, CurrentObject> = HashMap::new();
-
-    // SQLite rows are the reliable source of the payload hash.
-    for managed in state {
-        if managed.source_id != source_id {
-            continue;
-        }
-        let name = resource_name_from_href(&managed.href);
-        if !name.starts_with(&prefix) {
-            continue;
-        }
-        current_by_name.insert(
-            name.clone(),
-            CurrentObject {
-                name,
-                kind: managed.object_kind.clone(),
-                object_id: managed.object_id.clone(),
-                payload_hash: Some(managed.payload_hash.clone()),
-                etag: managed.etag.clone(),
-            },
-        );
-    }
-
-    // Calendar entries fill in anything SQLite does not know about.
     for resource in current {
         let name = resource_name_from_href(&resource.href);
         if !name.starts_with(&prefix) {
             continue;
         }
-        if let Some(entry) = current_by_name.get_mut(&name) {
-            // Refresh the ETag from the live listing.
-            entry.etag.clone_from(&resource.etag);
-        } else {
-            let kind = infer_kind(&name);
-            let object_id = infer_object_id(&name);
-            current_by_name.insert(
-                name.clone(),
-                CurrentObject {
-                    name,
-                    kind,
-                    object_id,
-                    payload_hash: None,
-                    etag: resource.etag.clone(),
-                },
-            );
-        }
+        let managed = state_by_name.get(name).copied();
+        current_by_name.insert(
+            name.to_owned(),
+            CurrentObject {
+                kind: managed.map_or_else(|| infer_kind(name), |row| row.object_kind.clone()),
+                object_id: managed
+                    .map_or_else(|| infer_object_id(name), |row| row.object_id.clone()),
+                payload_hash: managed.map(|row| row.payload_hash.clone()),
+                sequence: managed.map_or(0, |row| row.sequence),
+            },
+        );
     }
 
-    let desired_names: HashSet<&str> = desired.iter().map(|event| event.name.as_str()).collect();
+    let desired_names: HashSet<String> = desired.iter().map(|event| event.name.clone()).collect();
     let mut plan = SyncPlan::default();
 
     // Creates and updates.
-    for event in desired {
+    for mut event in desired {
         match current_by_name.get(&event.name) {
-            None => plan.creates.push(event.clone()),
+            None => plan.creates.push(event),
             Some(current) => {
                 let changed = match &current.payload_hash {
                     Some(stored) => stored != &event.payload_hash,
@@ -97,29 +70,58 @@ pub fn reconcile(
                     None => true,
                 };
                 if changed {
-                    plan.updates.push(event.clone());
+                    event.sequence = current.sequence.saturating_add(1);
+                    set_sequence(&mut event)?;
+                    plan.updates.push(event);
                 }
             }
         }
     }
 
     // Deletes: current objects that are not in the desired set.
-    for current in current_by_name.values() {
-        if !desired_names.contains(current.name.as_str()) {
+    for (name, current) in &current_by_name {
+        if !desired_names.contains(name) {
             plan.deletes.push(PlannedDelete {
                 kind: current.kind.clone(),
                 object_id: current.object_id.clone(),
-                name: current.name.clone(),
+                name: name.clone(),
             });
         }
     }
 
-    plan
+    let live_names: HashSet<&str> = current_by_name.keys().map(String::as_str).collect();
+    plan.orphaned_state = state_by_name
+        .into_iter()
+        .filter(|(name, _)| !live_names.contains(name))
+        .map(|(name, row)| PlannedDelete {
+            kind: row.object_kind.clone(),
+            object_id: row.object_id.clone(),
+            name: name.to_owned(),
+        })
+        .collect();
+
+    Ok(plan)
+}
+
+fn set_sequence(event: &mut DesiredEvent) -> Result<(), Error> {
+    let value_start = event
+        .ics
+        .find("SEQUENCE:")
+        .map(|start| start + "SEQUENCE:".len())
+        .ok_or_else(|| Error::CalendarPayload(format!("{} has no SEQUENCE", event.name)))?;
+    let value_end = event.ics[value_start..]
+        .find("\r\n")
+        .map(|end| value_start + end)
+        .ok_or_else(|| Error::CalendarPayload(format!("{} has malformed SEQUENCE", event.name)))?;
+    event
+        .ics
+        .replace_range(value_start..value_end, &event.sequence.to_string());
+    Ok(())
 }
 
 /// Extracts the trailing file name from a DAV href.
-fn resource_name_from_href(href: &str) -> String {
-    href.rsplit('/').next().unwrap_or(href).to_owned()
+fn resource_name_from_href(href: &str) -> &str {
+    href.rsplit('/').next().unwrap_or(href)
 }
 
 /// Infers the object kind from a managed resource name.
@@ -216,7 +218,13 @@ mod tests {
                 .single()
                 .expect("ts"),
         };
-        plan_desired_events(&input)
+        let snapshot = crate::domain::calculate_workload(
+            input.issues,
+            input.team,
+            input.in_progress_status_ids,
+            input.today,
+        );
+        plan_desired_events(&input, &snapshot)
     }
 
     fn state_row(name: &str, kind: &str, hash: &str) -> ManagedObject {
@@ -235,10 +243,24 @@ mod tests {
     #[test]
     fn empty_calendar_yields_creates_only() {
         let desired = desired_for(381);
-        let plan = reconcile(SOURCE, &desired, &[], &[]);
-        assert_eq!(plan.creates.len(), desired.len());
+        let desired_len = desired.len();
+        let plan = reconcile(SOURCE, desired, &[], &[]).expect("plan");
+        assert_eq!(plan.creates.len(), desired_len);
         assert!(plan.updates.is_empty());
         assert!(plan.deletes.is_empty());
+    }
+
+    #[test]
+    fn sqlite_row_does_not_hide_missing_calendar_resource() {
+        let desired = desired_for(381);
+        let state: Vec<ManagedObject> = desired
+            .iter()
+            .map(|event| state_row(&event.name, &event.kind, &event.payload_hash))
+            .collect();
+        let desired_len = desired.len();
+        let plan = reconcile(SOURCE, desired, &[], &state).expect("plan");
+        assert_eq!(plan.creates.len(), desired_len);
+        assert_eq!(plan.orphaned_state.len(), desired_len);
     }
 
     #[test]
@@ -248,8 +270,18 @@ mod tests {
             .iter()
             .map(|event| state_row(&event.name, &event.kind, &event.payload_hash))
             .collect();
-        let plan = reconcile(SOURCE, &desired, &[], &state);
-        assert_eq!(plan.operation_count(), 0, "second run must be a no-op");
+        let current: Vec<Resource> = desired
+            .iter()
+            .map(|event| Resource {
+                href: event.name.clone(),
+                etag: Some("\"live\"".into()),
+                content_type: None,
+            })
+            .collect();
+        let plan = reconcile(SOURCE, desired, &current, &state).expect("plan");
+        assert!(plan.creates.is_empty());
+        assert!(plan.updates.is_empty());
+        assert!(plan.deletes.is_empty());
     }
 
     #[test]
@@ -259,18 +291,32 @@ mod tests {
             .iter()
             .map(|event| state_row(&event.name, &event.kind, "stale-hash"))
             .collect();
-        let plan = reconcile(SOURCE, &desired, &[], &state);
-        assert_eq!(plan.updates.len(), desired.len());
+        let desired_len = desired.len();
+        let current: Vec<Resource> = desired
+            .iter()
+            .map(|event| Resource {
+                href: event.name.clone(),
+                etag: Some("\"live\"".into()),
+                content_type: None,
+            })
+            .collect();
+        let plan = reconcile(SOURCE, desired, &current, &state).expect("plan");
+        assert_eq!(plan.updates.len(), desired_len);
         assert!(plan.creates.is_empty());
+        assert!(
+            plan.updates
+                .iter()
+                .all(|event| { event.sequence == 2 && event.ics.contains("SEQUENCE:2\r\n") })
+        );
     }
 
     #[test]
     fn stale_state_object_is_deleted() {
         let desired: Vec<DesiredEvent> = vec![];
         let state = vec![state_row("rm-alt-orchestra-issue-381.ics", "task", "hash")];
-        let plan = reconcile(SOURCE, &desired, &[], &state);
-        assert_eq!(plan.deletes.len(), 1);
-        assert_eq!(plan.deletes[0].object_id, "381");
+        let plan = reconcile(SOURCE, desired, &[], &state).expect("plan");
+        assert!(plan.deletes.is_empty());
+        assert_eq!(plan.orphaned_state[0].object_id, "381");
     }
 
     #[test]
@@ -283,7 +329,7 @@ mod tests {
             etag: Some("\"live\"".into()),
             content_type: None,
         }];
-        let plan = reconcile(SOURCE, &desired, &current, &[]);
+        let plan = reconcile(SOURCE, desired, &current, &[]).expect("plan");
         // The task is present in the calendar -> update, not create; summary is new.
         assert!(plan.updates.iter().any(|u| u.object_id == "381"));
         assert!(!plan.creates.iter().any(|c| c.object_id == "381"));
@@ -297,7 +343,7 @@ mod tests {
             etag: Some("\"f\"".into()),
             content_type: None,
         };
-        let plan = reconcile(SOURCE, &desired, &[foreign], &[]);
+        let plan = reconcile(SOURCE, desired, &[foreign], &[]).expect("plan");
         assert!(plan.deletes.is_empty());
     }
 
@@ -309,7 +355,7 @@ mod tests {
             etag: Some("\"o\"".into()),
             content_type: None,
         };
-        let plan = reconcile(SOURCE, &desired, &[other], &[]);
+        let plan = reconcile(SOURCE, desired, &[other], &[]).expect("plan");
         assert!(plan.deletes.is_empty());
     }
 

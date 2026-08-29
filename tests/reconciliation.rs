@@ -18,7 +18,7 @@ use redmine_nextcloud_sync::{
     sync::runner::{OwnedRunParams, run_sync_once},
 };
 use url::Url;
-use wiremock::matchers::{header, method};
+use wiremock::matchers::{body_string_contains, header, method};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const SOURCE: &str = "alt-orchestra";
@@ -143,13 +143,9 @@ async fn mount_listing(server: &MockServer, names: &[&str]) {
 }
 
 #[tokio::test]
-async fn first_run_creates_then_second_run_is_a_noop() {
-    let state_path = {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("state.sqlite3");
-        std::mem::forget(dir);
-        path
-    };
+async fn created_object_is_idempotent_and_restored_when_missing() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state_path = dir.path().join("state.sqlite3");
     let state = StateRepository::open(&state_path).expect("state must open");
     let issues = vec![issue(381, 17, 24)];
 
@@ -194,16 +190,33 @@ async fn first_run_creates_then_second_run_is_a_noop() {
         assert_eq!(outcome.updated, 0, "no updates when content unchanged");
         assert_eq!(outcome.deleted, 0, "no deletes when content unchanged");
     }
+
+    // The task was manually removed from Nextcloud while SQLite still has it.
+    // The next complete snapshot must recreate it.
+    {
+        let server = MockServer::start().await;
+        mount_listing(&server, &["rm-alt-orchestra-summary-17.ics"]).await;
+        Mock::given(method("PUT"))
+            .respond_with(ResponseTemplate::new(201).insert_header("ETag", "\"restored\""))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let outcome = run_sync_once(
+            &params(vec![issue(381, 17, 24)]).borrow(),
+            &client(&server.uri()),
+            &state,
+        )
+        .await
+        .expect("missing task must be restored");
+        assert_eq!(outcome.created, 1);
+    }
 }
 
 #[tokio::test]
 async fn closed_issue_is_deleted_and_state_row_removed() {
-    let state_path = {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("state.sqlite3");
-        std::mem::forget(dir);
-        path
-    };
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state_path = dir.path().join("state.sqlite3");
     let state = StateRepository::open(&state_path).expect("state must open");
 
     // Seed: one active issue creates the task + summary.
@@ -244,6 +257,7 @@ async fn closed_issue_is_deleted_and_state_row_removed() {
             .mount(&server)
             .await;
         Mock::given(method("PUT"))
+            .and(body_string_contains("SEQUENCE:1\r\n"))
             .respond_with(ResponseTemplate::new(204).insert_header("ETag", "\"updated\""))
             .expect(1) // the summary (level changed low -> free)
             .mount(&server)
@@ -270,12 +284,8 @@ async fn closed_issue_is_deleted_and_state_row_removed() {
 
 #[tokio::test]
 async fn foreign_object_is_never_touched() {
-    let state_path = {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("state.sqlite3");
-        std::mem::forget(dir);
-        path
-    };
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state_path = dir.path().join("state.sqlite3");
     let state = StateRepository::open(&state_path).expect("state must open");
 
     // The calendar contains a foreign manual meeting; we have no active issues.
@@ -295,4 +305,26 @@ async fn foreign_object_is_never_touched() {
         .expect("sync must not touch foreign objects");
     assert_eq!(outcome.deleted, 0);
     assert_eq!(outcome.created, 1, "only the member summary is created");
+}
+
+#[tokio::test]
+async fn dry_run_does_not_write_sync_journal() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state_path = dir.path().join("state.sqlite3");
+    let state = StateRepository::open(&state_path).expect("state must open");
+    let server = MockServer::start().await;
+    mount_listing(&server, &[]).await;
+    let mut dry_run = params(vec![issue(381, 17, 24)]);
+    dry_run.dry_run = true;
+
+    let outcome = run_sync_once(&dry_run.borrow(), &client(&server.uri()), &state)
+        .await
+        .expect("dry run");
+    assert_eq!(outcome.created, 2);
+
+    let connection = rusqlite::Connection::open(&state_path).expect("inspect state");
+    let runs: i64 = connection
+        .query_row("SELECT count(*) FROM sync_runs", [], |row| row.get(0))
+        .expect("count runs");
+    assert_eq!(runs, 0);
 }

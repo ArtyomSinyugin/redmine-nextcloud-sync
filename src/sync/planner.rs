@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     calendar::{ColorPalette, RenderContext, build_member_summary_event, build_task_event},
-    domain::{Issue, TeamMember, calculate_workload, is_overdue},
+    domain::{Issue, TeamMember, WorkloadSnapshot, is_overdue},
 };
 
 /// The inputs required to compute a sync plan for one cycle.
@@ -36,6 +36,8 @@ pub struct DesiredEvent {
     pub uid: String,
     /// SHA-256 hex digest of the normalized payload used for change detection.
     pub payload_hash: String,
+    /// iCalendar revision written to `SEQUENCE`.
+    pub sequence: u32,
     /// The rendered iCalendar document (CRLF).
     pub ics: String,
 }
@@ -56,14 +58,8 @@ pub struct SyncPlan {
     pub updates: Vec<DesiredEvent>,
     /// Current-state objects (by `name`) that are not in the desired set.
     pub deletes: Vec<PlannedDelete>,
-}
-
-impl SyncPlan {
-    /// Total number of mutating operations the plan describes.
-    #[must_use]
-    pub fn operation_count(&self) -> usize {
-        self.creates.len() + self.updates.len() + self.deletes.len()
-    }
+    /// SQLite rows whose resources no longer exist in CalDAV.
+    pub orphaned_state: Vec<PlannedDelete>,
 }
 
 /// Computes the desired calendar objects for a complete Redmine snapshot.
@@ -72,14 +68,10 @@ impl SyncPlan {
 /// without dates (or with an invalid range) still contribute to the member
 /// summary and diagnostics but produce no task event of their own.
 #[must_use]
-pub fn plan_desired_events(input: &PlanInput<'_>) -> Vec<DesiredEvent> {
-    let snapshot = calculate_workload(
-        input.issues,
-        input.team,
-        input.in_progress_status_ids,
-        input.today,
-    );
-
+pub fn plan_desired_events(
+    input: &PlanInput<'_>,
+    snapshot: &WorkloadSnapshot,
+) -> Vec<DesiredEvent> {
     // Index issues by id so task events can be rebuilt with their assignee's level.
     let issues_by_id: std::collections::HashMap<u64, &Issue> =
         input.issues.iter().map(|issue| (issue.id, issue)).collect();
@@ -115,6 +107,7 @@ pub fn plan_desired_events(input: &PlanInput<'_>) -> Vec<DesiredEvent> {
                 ),
                 uid: summary.uid,
                 payload_hash: hash_payload(&summary.ics),
+                sequence: 0,
                 ics: summary.ics,
             });
         }
@@ -147,6 +140,7 @@ pub fn plan_desired_events(input: &PlanInput<'_>) -> Vec<DesiredEvent> {
                     name: format!("rm-{}-issue-{issue_id}.ics", input.source_id),
                     uid: task.uid,
                     payload_hash: hash_payload(&task.ics),
+                    sequence: 0,
                     ics: task.ics,
                 });
             }
@@ -165,9 +159,16 @@ pub fn plan_desired_events(input: &PlanInput<'_>) -> Vec<DesiredEvent> {
 /// change detection stable (spec §19).
 #[must_use]
 pub fn hash_payload(ics: &str) -> String {
-    let normalized = normalize_for_hash(ics);
     let mut hasher = Sha256::new();
-    hasher.update(normalized.as_bytes());
+    for line in ics.lines().filter(|line| {
+        !matches!(
+            line.split(':').next().unwrap_or(""),
+            "DTSTAMP" | "LAST-MODIFIED" | "SEQUENCE"
+        )
+    }) {
+        hasher.update(line.as_bytes());
+        hasher.update(b"\n");
+    }
     let digest = hasher.finalize();
     let mut hex = String::with_capacity(digest.len() * 2);
     for byte in digest {
@@ -175,17 +176,6 @@ pub fn hash_payload(ics: &str) -> String {
         let _ = write!(hex, "{byte:02x}");
     }
     hex
-}
-
-/// Removes volatile iCalendar lines so equal logical content hashes identically.
-fn normalize_for_hash(ics: &str) -> String {
-    ics.lines()
-        .filter(|line| {
-            let key = line.split(':').next().unwrap_or("");
-            !matches!(key, "DTSTAMP" | "LAST-MODIFIED" | "SEQUENCE")
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
 }
 
 #[cfg(test)]
@@ -257,7 +247,8 @@ mod tests {
                 .single()
                 .expect("ts"),
         };
-        plan_desired_events(&input)
+        let snapshot = crate::domain::calculate_workload(issues, &team, &[3], date(25));
+        plan_desired_events(&input, &snapshot)
     }
 
     #[test]
@@ -287,13 +278,6 @@ mod tests {
         let plan = plan(&issues);
         assert_eq!(plan.len(), 1);
         assert_eq!(plan[0].kind, "member_summary");
-    }
-
-    #[test]
-    fn payload_hash_is_stable_for_identical_content() {
-        let issues = vec![issue(381, Some(17), Some(date(24)))];
-        // Rebuilding with the same logical content yields the same hash.
-        assert_eq!(plan(&issues)[0].payload_hash, plan(&issues)[0].payload_hash);
     }
 
     #[test]

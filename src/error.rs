@@ -45,6 +45,8 @@ pub enum Error {
     CalDavProtocol(String),
     #[error("caldav conflict: {0}")]
     CalDavConflict(String),
+    #[error("generated calendar payload is invalid: {0}")]
+    CalendarPayload(String),
     #[error("service is shutting down")]
     Shutdown,
     #[error(transparent)]

@@ -60,6 +60,7 @@ struct Inner {
     source_id_prefix: String,
     username: String,
     app_password: SecretString,
+    max_parallel_requests: usize,
 }
 
 impl CalDavClient {
@@ -103,6 +104,7 @@ impl CalDavClient {
                 source_id_prefix,
                 username: nextcloud.username.clone(),
                 app_password: app_password.to_owned().into(),
+                max_parallel_requests: service.max_parallel_requests,
             }),
         })
     }
@@ -111,6 +113,12 @@ impl CalDavClient {
     #[must_use]
     pub fn managed_prefix(&self) -> &str {
         &self.inner.source_id_prefix
+    }
+
+    /// Maximum number of concurrent requests allowed for this server.
+    #[must_use]
+    pub fn max_parallel_requests(&self) -> usize {
+        self.inner.max_parallel_requests
     }
 
     /// Checks that the calendar exists and credentials allow DAV access.

@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OpenFlags, params};
 
 /// A calendar object the service owns, keyed by `(source_id, kind, id)`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,6 +39,8 @@ pub enum StateError {
         path: std::path::PathBuf,
         source: rusqlite::Error,
     },
+    #[error("state database lock is poisoned")]
+    Poisoned,
 }
 
 /// A handle to the SQLite state database.
@@ -94,8 +96,24 @@ impl StateRepository {
         })
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, Connection> {
-        self.connection.lock().expect("state lock is not poisoned")
+    /// Opens an existing database without changing it or running migrations.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StateError::Open`] when the database does not exist or cannot be read.
+    pub fn open_read_only(path: &Path) -> Result<Self, StateError> {
+        let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|source| StateError::Open {
+                path: path.to_path_buf(),
+                source,
+            })?;
+        Ok(Self {
+            connection: std::sync::Mutex::new(connection),
+        })
+    }
+
+    fn lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>, StateError> {
+        self.connection.lock().map_err(|_| StateError::Poisoned)
     }
 
     /// Returns every managed object for the given source id.
@@ -104,7 +122,7 @@ impl StateRepository {
     ///
     /// Returns [`StateError::Sqlite`] when the query fails.
     pub fn list_managed(&self, source_id: &str) -> Result<Vec<ManagedObject>, StateError> {
-        let connection = self.lock();
+        let connection = self.lock()?;
         let mut statement = connection.prepare(
             "SELECT source_id, object_kind, object_id, href, uid, etag, payload_hash, sequence
                  FROM managed_objects WHERE source_id = ?1",
@@ -119,7 +137,7 @@ impl StateRepository {
     ///
     /// Returns [`StateError::Sqlite`] when the statement fails.
     pub fn upsert_managed(&self, object: &ManagedObject) -> Result<(), StateError> {
-        let connection = self.lock();
+        let connection = self.lock()?;
         connection.execute(
             r"INSERT INTO managed_objects (
                 source_id, object_kind, object_id, href, uid, etag, payload_hash,
@@ -158,7 +176,7 @@ impl StateRepository {
         object_kind: &str,
         object_id: &str,
     ) -> Result<(), StateError> {
-        let connection = self.lock();
+        let connection = self.lock()?;
         connection.execute(
             "DELETE FROM managed_objects WHERE source_id = ?1 AND object_kind = ?2 AND object_id = ?3",
             params![source_id, object_kind, object_id],
@@ -172,7 +190,7 @@ impl StateRepository {
     ///
     /// Returns [`StateError::Sqlite`] when the statement fails.
     pub fn start_run(&self, run_id: &str, started_at: &str) -> Result<(), StateError> {
-        let connection = self.lock();
+        let connection = self.lock()?;
         connection.execute(
             "INSERT INTO sync_runs (run_id, started_at, status) VALUES (?1, ?2, 'running')",
             params![run_id, started_at],
@@ -192,7 +210,7 @@ impl StateRepository {
         counters: RunCounters,
         error_message: Option<&str>,
     ) -> Result<(), StateError> {
-        let connection = self.lock();
+        let connection = self.lock()?;
         connection.execute(
             r"UPDATE sync_runs SET finished_at = datetime('now'), status = ?2, fetched_issues = ?3, created_objects = ?4, updated_objects = ?5, deleted_objects = ?6, error_message = ?7 WHERE run_id = ?1;",
             params![
@@ -215,7 +233,7 @@ impl StateRepository {
     ///
     /// Returns [`StateError::Sqlite`] when the query fails.
     pub fn last_success_time(&self) -> Result<Option<String>, StateError> {
-        let connection = self.lock();
+        let connection = self.lock()?;
         let sql = "SELECT finished_at FROM sync_runs WHERE status = 'success' ORDER BY rowid DESC LIMIT 1";
         let mut statement = connection.prepare(sql)?;
         let mut rows = statement.query_map([], |row| row.get::<_, String>(0))?;
@@ -243,13 +261,11 @@ fn row_to_managed_object(row: &rusqlite::Row<'_>) -> rusqlite::Result<ManagedObj
 mod tests {
     use super::*;
 
-    fn repo() -> StateRepository {
+    fn repo() -> (tempfile::TempDir, StateRepository) {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("state.sqlite3");
-        // Keep the tempdir alive for the lifetime of the test process by leaking it;
-        // SQLite in WAL mode tolerates the directory outliving the handle here.
-        std::mem::forget(dir);
-        StateRepository::open(&path).expect("repo must open")
+        let repo = StateRepository::open(&path).expect("repo must open");
+        (dir, repo)
     }
 
     fn object(kind: &str, id: &str, hash: &str) -> ManagedObject {
@@ -267,7 +283,7 @@ mod tests {
 
     #[test]
     fn upsert_then_list_roundtrips() {
-        let repo = repo();
+        let (_dir, repo) = repo();
         repo.upsert_managed(&object("task", "381", "hash-a"))
             .expect("upsert");
         repo.upsert_managed(&object("member_summary", "17", "hash-b"))
@@ -284,7 +300,7 @@ mod tests {
 
     #[test]
     fn upsert_overwrites_existing_row() {
-        let repo = repo();
+        let (_dir, repo) = repo();
         repo.upsert_managed(&object("task", "381", "old"))
             .expect("first");
         let mut updated = object("task", "381", "new");
@@ -299,7 +315,7 @@ mod tests {
 
     #[test]
     fn delete_removes_object() {
-        let repo = repo();
+        let (_dir, repo) = repo();
         repo.upsert_managed(&object("task", "381", "hash-a"))
             .expect("upsert");
         repo.delete_managed("alt-orchestra", "task", "381")
