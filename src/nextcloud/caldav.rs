@@ -359,6 +359,57 @@ impl CalDavClient {
         name.starts_with(&self.inner.source_id_prefix)
     }
 
+    /// Fetches the raw iCalendar body of a managed resource (for ownership
+    /// verification before deletion when SQLite has no confirming row).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::CalDavProtocol`] on unexpected responses and
+    /// [`Error::CalDavRequest`] on transport failure.
+    pub async fn get_resource(&self, name: &str) -> Result<String, Error> {
+        let url = self.resource_url(name)?;
+        let result = self
+            .authenticated(self.inner.http.get(url.clone()))
+            .header("Accept", "text/calendar")
+            .send()
+            .await;
+
+        match result {
+            Ok(response) => {
+                let status = response.status();
+                if matches!(status.as_u16(), 401 | 403) {
+                    tracing::warn!(%url, %status, "nextcloud authentication failed");
+                    return Err(Error::NextcloudAuthentication);
+                }
+                if !status.is_success() {
+                    let body = response.text().await.unwrap_or_default();
+                    return Err(Error::CalDavProtocol(format!(
+                        "get {name}: unexpected status {} ({})",
+                        status.as_u16(),
+                        crate::error::truncate_error_body(&body)
+                    )));
+                }
+                Ok(response.text().await.unwrap_or_default())
+            }
+            Err(source) => Err(Error::CalDavRequest {
+                url: url.to_string(),
+                source,
+            }),
+        }
+    }
+
+    /// Returns `true` when the fetched resource body carries both ownership
+    /// markers this service writes (`X-SYNC-OWNER` and `X-REDMINE-SOURCE-ID`).
+    #[must_use]
+    pub fn is_owned_payload(&self, payload: &str) -> bool {
+        let has_owner = payload
+            .lines()
+            .any(|line| line.trim_end() == "X-SYNC-OWNER:redmine-nextcloud-sync");
+        let source_marker = format!("X-REDMINE-SOURCE-ID:{}", self.inner.source_id);
+        let has_source = payload.lines().any(|line| line.trim_end() == source_marker);
+        has_owner && has_source
+    }
+
     /// Fetches the current ETag of a resource via PROPFIND Depth 0 on the object.
     async fn fetch_etag(&self, name: &str) -> Result<String, Error> {
         let url = self.resource_url(name)?;
@@ -482,17 +533,13 @@ impl CalDavClient {
     }
 
     fn ensure_owned_payload(&self, payload: &str) -> Result<(), Error> {
-        let has_owner = payload
-            .lines()
-            .any(|line| line.trim_end() == "X-SYNC-OWNER:redmine-nextcloud-sync");
-        let source_marker = format!("X-REDMINE-SOURCE-ID:{}", self.inner.source_id);
-        let has_source = payload.lines().any(|line| line.trim_end() == source_marker);
-        if !has_owner || !has_source {
-            return Err(Error::CalDavConflict(
+        if self.is_owned_payload(payload) {
+            Ok(())
+        } else {
+            Err(Error::CalDavConflict(
                 "refusing to write payload without matching ownership markers".to_owned(),
-            ));
+            ))
         }
-        Ok(())
     }
 }
 

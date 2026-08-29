@@ -1,7 +1,7 @@
 use thiserror::Error;
 use url::ParseError;
 
-use crate::config::ConfigError;
+use crate::{config::ConfigError, state::StateError};
 
 /// Maximum byte length of a remote error body quoted in diagnostics.
 const MAX_ERROR_BODY: usize = 200;
@@ -45,6 +45,8 @@ pub enum Error {
     CalDavProtocol(String),
     #[error("caldav conflict: {0}")]
     CalDavConflict(String),
+    #[error(transparent)]
+    StateDatabase(#[from] StateError),
     #[error("invalid URL: {0}")]
     InvalidUrl(#[from] ParseError),
 }
