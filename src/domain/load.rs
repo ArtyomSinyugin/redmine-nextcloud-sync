@@ -6,6 +6,19 @@ pub enum LoadLevel {
     High,
 }
 
+impl LoadLevel {
+    /// Stable machine-readable name used in `X-WORKLOAD-LEVEL`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Free => "FREE",
+            Self::Low => "LOW",
+            Self::Normal => "NORMAL",
+            Self::High => "HIGH",
+        }
+    }
+}
+
 #[must_use]
 pub const fn classify_load(active_issue_count: usize) -> LoadLevel {
     match active_issue_count {

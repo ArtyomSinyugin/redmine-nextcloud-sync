@@ -10,6 +10,7 @@ license = "MIT"
 chrono = { version = "0.4.45", features = ["serde"] }
 chrono-tz = { version = "0.10.4", features = ["serde"] }
 clap = { version = "4.6.0", features = ["derive"] }
+icalendar = "0.17.13"
 rand = "0.10.2"
 reqwest = { version = "0.12", default-features = false, features = ["json", "charset", "rustls-tls", "http2"] }
 serde = { version = "1.0.229", features = ["derive"] }
