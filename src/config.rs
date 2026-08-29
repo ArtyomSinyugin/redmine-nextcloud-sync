@@ -190,6 +190,11 @@ impl Config {
             &self.redmine.base_url,
             self.service.development_allow_http,
         )?;
+        if self.redmine.base_url.query().is_some() || self.redmine.base_url.fragment().is_some() {
+            return Err(validation(
+                "redmine.base_url must not contain a query or fragment",
+            ));
+        }
         validate_http_url(
             "nextcloud.calendar_url",
             &self.nextcloud.calendar_url,
@@ -536,6 +541,19 @@ display_name = "Duplicate"
         let config: Config = toml::from_str(&source).expect("test configuration must parse");
 
         assert!(matches!(config.validate(), Err(ConfigError::Validation(_))));
+    }
+
+    #[test]
+    fn rejects_redmine_query_and_fragment() {
+        let temp = tempdir().expect("temporary directory must be created");
+        for suffix in ["?key=value", "#fragment"] {
+            let source = valid_toml(&temp.path().join("state.sqlite3")).replace(
+                "https://redmine.example.test",
+                &format!("https://redmine.example.test{suffix}"),
+            );
+            let config: Config = toml::from_str(&source).expect("configuration parses");
+            assert!(matches!(config.validate(), Err(ConfigError::Validation(_))));
+        }
     }
 
     #[test]

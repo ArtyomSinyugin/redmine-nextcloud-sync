@@ -66,7 +66,7 @@ pub fn build_runtime(config: &Config) -> Result<Runtime, Error> {
         team: config.team_members(),
         colors: config.color_palette(),
         source_id: config.service.source_id.clone(),
-        redmine_base_url: config.redmine.base_url.to_string(),
+        redmine_base_url: crate::redmine::normalize_base_url(&config.redmine.base_url).to_string(),
         in_progress_status_ids: config.redmine.in_progress_status_ids.clone(),
         poll_interval: Duration::from_secs(config.service.poll_interval_seconds),
         listen_address: config.service.listen_address.clone(),

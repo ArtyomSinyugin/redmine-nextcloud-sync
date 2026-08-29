@@ -31,7 +31,7 @@ config:
   developmentAllowHttp: false
 
 redmine:
-  baseUrl: ""            # e.g. https://redmine.example.test (no trailing slash)
+  baseUrl: ""            # e.g. https://redmine.example.test/redmine
   projectIds: []         # empty = all projects visible to the integration user
   inProgressStatusIds: [3]
 

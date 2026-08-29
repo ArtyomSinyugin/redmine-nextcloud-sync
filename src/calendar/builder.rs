@@ -236,7 +236,11 @@ pub fn build_task_event(
         description,
         color,
         categories: categories.join(","),
-        url: Some(format!("{redmine_base_url}/issues/{}", issue.id)),
+        url: Some(format!(
+            "{}/issues/{}",
+            redmine_base_url.trim_end_matches('/'),
+            issue.id
+        )),
         x_properties,
     })
 }

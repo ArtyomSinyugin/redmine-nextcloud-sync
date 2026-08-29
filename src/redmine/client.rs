@@ -2,7 +2,7 @@ use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use tokio::sync::Semaphore;
 
-use futures_util::{StreamExt, stream};
+use futures_util::{StreamExt, TryStreamExt, stream};
 use reqwest::Client as HttpClient;
 use secrecy::{ExposeSecret, SecretString};
 use url::Url;
@@ -30,7 +30,7 @@ struct Inner {
     http: HttpClient,
     config: RedmineConfig,
     api_key: SecretString,
-    max_parallel_requests: usize,
+    request_permits: Semaphore,
 }
 
 impl Client {
@@ -62,12 +62,14 @@ impl Client {
             source,
         })?;
 
+        let mut config = config.clone();
+        config.base_url = super::normalize_base_url(&config.base_url);
         Ok(Self {
             inner: Arc::new(Inner {
                 http,
-                config: config.clone(),
+                config,
                 api_key: api_key.into(),
-                max_parallel_requests,
+                request_permits: Semaphore::new(max_parallel_requests),
             }),
         })
     }
@@ -106,29 +108,18 @@ impl Client {
                     .map(move |status_id| (*project_id, *status_id))
             })
             .collect();
-        // Bounded concurrency over the independent (project, status) queries;
-        // a failure in any query aborts the whole snapshot (fail-fast).
-        let semaphore = Arc::new(Semaphore::new(self.inner.max_parallel_requests));
+        let concurrency = queries.len().max(1);
         let query_results = stream::iter(queries)
-            .map(|(project_id, status_id)| {
-                let semaphore = Arc::clone(&semaphore);
-                async move {
-                    let _permit = semaphore
-                        .acquire_owned()
-                        .await
-                        .expect("semaphore not closed");
-                    self.fetch_query(project_id, status_id).await
-                }
-            })
-            .buffer_unordered(self.inner.max_parallel_requests)
-            .collect::<Vec<_>>()
-            .await;
-
-        let mut collected: HashMap<u64, IssueDto> = HashMap::new();
-        for result in query_results {
-            let page_set = result.inspect_err(
+            .map(|(project_id, status_id)| self.fetch_query(project_id, status_id))
+            .buffer_unordered(concurrency)
+            .try_collect::<Vec<_>>()
+            .await
+            .inspect_err(
                 |error| tracing::warn!(%error, "redmine query failed; snapshot aborted"),
             )?;
+
+        let mut collected: HashMap<u64, IssueDto> = HashMap::new();
+        for page_set in query_results {
             for issue in page_set {
                 match collected.get_mut(&issue.id) {
                     Some(current) if current.updated_on <= issue.updated_on => *current = issue,
@@ -155,9 +146,7 @@ impl Client {
     /// Returns the same transport errors as [`Self::fetch_active_issues`].
     pub async fn fetch_issue_statuses(&self) -> Result<Vec<super::models::IssueStatusDto>, Error> {
         let url = self.inner.config.base_url.join("issue_statuses.json")?;
-        let response: IssueStatusesResponse =
-            request_with_retries(&self.inner.http, &url, self.inner.api_key.expose_secret())
-                .await?;
+        let response: IssueStatusesResponse = self.send_json(&url).await?;
         Ok(response.issue_statuses)
     }
 
@@ -186,7 +175,7 @@ impl Client {
             query.append_pair("offset", &offset.to_string());
         }
 
-        request_with_retries(&self.inner.http, &url, self.inner.api_key.expose_secret()).await
+        self.send_json(&url).await
     }
 
     /// Fetch every page for one project/status pair and validate its envelope.
@@ -202,7 +191,6 @@ impl Client {
     /// the caller for the query), so a multi-page query cannot saturate the
     /// global parallelism limit and starve sibling queries.
     async fn fetch_query(&self, project_id: u64, status_id: u64) -> Result<Vec<IssueDto>, Error> {
-        let page_size = self.inner.config.page_size;
         let first = self.fetch_issues_page(project_id, status_id, 0).await?;
         if first.offset != 0 {
             return Err(Error::RedmineIncompleteSnapshot {
@@ -211,15 +199,7 @@ impl Client {
             });
         }
         let total = first.total_count;
-        let fetched_first = u64::try_from(first.issues.len()).map_err(|_| {
-            Error::RedmineProtocol("page contains too many issues to count".to_owned())
-        })?;
-        if fetched_first == 0 && total > 0 {
-            return Err(Error::RedmineIncompleteSnapshot {
-                reason: "pagination made no progress",
-                received: first.issues.len(),
-            });
-        }
+        let effective_limit = validate_page(&first, 0, total, None)?;
 
         let mut issues = first.issues;
         tracing::debug!(
@@ -231,39 +211,17 @@ impl Client {
         );
 
         // Remaining page offsets, bounded by the global parallelism limit.
-        let mut offsets: Vec<u64> = Vec::new();
-        let mut offset = fetched_first;
+        let mut offsets = Vec::new();
+        let mut offset = effective_limit;
         while offset < total {
             offsets.push(offset);
-            offset += u64::from(page_size);
+            offset = offset.saturating_add(effective_limit);
         }
         if !offsets.is_empty() {
-            let semaphore = Arc::new(Semaphore::new(self.inner.max_parallel_requests));
-            let page_results = self
-                .fetch_pages(&semaphore, project_id, status_id, offsets)
-                .await;
-            for result in page_results {
-                let (expected_offset, page) = result.inspect_err(
-                    |error| tracing::warn!(%error, "redmine page failed; snapshot aborted"),
-                )?;
-                if page.offset != expected_offset {
-                    return Err(Error::RedmineIncompleteSnapshot {
-                        reason: "server returned an unexpected page offset",
-                        received: issues.len(),
-                    });
-                }
-                if page.total_count != total {
-                    return Err(Error::RedmineIncompleteSnapshot {
-                        reason: "total_count changed during pagination",
-                        received: issues.len(),
-                    });
-                }
-                if page.issues.is_empty() {
-                    return Err(Error::RedmineIncompleteSnapshot {
-                        reason: "pagination made no progress",
-                        received: issues.len(),
-                    });
-                }
+            let mut page_results = self.fetch_pages(project_id, status_id, offsets).await?;
+            page_results.sort_unstable_by_key(|(expected_offset, _)| *expected_offset);
+            for (expected_offset, page) in page_results {
+                validate_page(&page, expected_offset, total, Some(effective_limit))?;
                 tracing::debug!(
                     project_id,
                     status_id,
@@ -275,36 +233,77 @@ impl Client {
             }
         }
 
+        if u64::try_from(issues.len()).ok() != Some(total) {
+            return Err(Error::RedmineIncompleteSnapshot {
+                reason: "pagination did not cover total_count",
+                received: issues.len(),
+            });
+        }
+
         Ok(issues)
     }
 
-    /// Fetches several page offsets concurrently under the given semaphore.
+    /// Fetches several page offsets concurrently; each HTTP request uses the
+    /// client's single global semaphore.
     async fn fetch_pages(
         &self,
-        semaphore: &Arc<Semaphore>,
         project_id: u64,
         status_id: u64,
         offsets: Vec<u64>,
-    ) -> Vec<Result<(u64, IssuesResponse), Error>> {
+    ) -> Result<Vec<(u64, IssuesResponse)>, Error> {
+        let concurrency = offsets.len().max(1);
         stream::iter(offsets)
             .map(|offset| {
-                let semaphore = Arc::clone(semaphore);
                 let client = self.clone();
                 async move {
-                    let _permit = semaphore
-                        .acquire_owned()
-                        .await
-                        .expect("semaphore not closed");
                     client
                         .fetch_issues_page(project_id, status_id, offset)
                         .await
                         .map(|page| (offset, page))
                 }
             })
-            .buffer_unordered(self.inner.max_parallel_requests)
-            .collect::<Vec<_>>()
+            .buffer_unordered(concurrency)
+            .try_collect()
             .await
     }
+
+    async fn send_json<T: serde::de::DeserializeOwned>(&self, url: &Url) -> Result<T, Error> {
+        let _permit = self
+            .inner
+            .request_permits
+            .acquire()
+            .await
+            .map_err(|_| Error::Service("redmine request semaphore closed".to_owned()))?;
+        request_with_retries(&self.inner.http, url, self.inner.api_key.expose_secret()).await
+    }
+}
+
+fn validate_page(
+    page: &IssuesResponse,
+    expected_offset: u64,
+    total: u64,
+    expected_limit: Option<u64>,
+) -> Result<u64, Error> {
+    if page.offset != expected_offset || page.total_count != total {
+        return Err(Error::RedmineIncompleteSnapshot {
+            reason: "pagination envelope changed",
+            received: page.issues.len(),
+        });
+    }
+    if page.limit == 0 || expected_limit.is_some_and(|limit| page.limit != limit) {
+        return Err(Error::RedmineIncompleteSnapshot {
+            reason: "server returned an invalid page limit",
+            received: page.issues.len(),
+        });
+    }
+    let expected_count = total.saturating_sub(expected_offset).min(page.limit);
+    if u64::try_from(page.issues.len()).ok() != Some(expected_count) {
+        return Err(Error::RedmineIncompleteSnapshot {
+            reason: "page size does not cover its reported range",
+            received: page.issues.len(),
+        });
+    }
+    Ok(page.limit)
 }
 
 async fn request_with_retries<T>(http: &HttpClient, url: &Url, api_key: &str) -> Result<T, Error>
@@ -472,6 +471,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn preserves_redmine_deployment_subpath() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/redmine/issues.json"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "issues": [], "total_count": 0, "offset": 0, "limit": 100
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = client(&format!("{}/redmine", server.uri()));
+        assert!(
+            client
+                .fetch_active_issues()
+                .await
+                .expect("snapshot")
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
     async fn follows_pagination_until_total_count_is_reached() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
@@ -501,9 +521,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let mut cfg = config(&server.uri());
-        cfg.page_size = 1;
-        let client = client_with_config(&cfg);
+        let client = client(&server.uri());
 
         let issues = client
             .fetch_active_issues()
@@ -540,16 +558,18 @@ mod tests {
         Mock::given(method("GET"))
             .and(path("/issues.json"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "issues": [issue_json(1), issue_json(1)],
+                "issues": [issue_json(1)],
                 "total_count": 1,
                 "offset": 0,
                 "limit": 100
             })))
-            .expect(1)
+            .expect(2)
             .mount(&server)
             .await;
 
-        let issues = client(&server.uri())
+        let mut config = config(&server.uri());
+        config.in_progress_status_ids = vec![3, 5];
+        let issues = client_with_config(&config)
             .fetch_active_issues()
             .await
             .expect("snapshot must succeed");

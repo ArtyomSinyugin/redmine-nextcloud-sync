@@ -150,7 +150,10 @@ impl Application {
             caldav,
             state,
             source_id: config.service.source_id.clone(),
-            redmine_base_url: config.redmine.base_url.as_str().to_owned(),
+            redmine_base_url: redmine_nextcloud_sync::redmine::normalize_base_url(
+                &config.redmine.base_url,
+            )
+            .to_string(),
             in_progress_status_ids: config.redmine.in_progress_status_ids.clone(),
             team: config.team_members(),
             colors: config.color_palette(),
