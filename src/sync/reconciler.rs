@@ -9,12 +9,6 @@ use crate::{nextcloud::multistatus::Resource, state::ManagedObject};
 
 use super::planner::{DesiredEvent, PlannedDelete, SyncPlan};
 
-/// The result of reconciling desired state against current state.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ReconcileResult {
-    pub plan: SyncPlan,
-}
-
 struct CurrentObject {
     name: String,
     kind: String,
@@ -38,7 +32,7 @@ pub fn reconcile(
     desired: &[DesiredEvent],
     current: &[Resource],
     state: &[ManagedObject],
-) -> ReconcileResult {
+) -> SyncPlan {
     let prefix = format!("rm-{source_id}-");
 
     let mut current_by_name: HashMap<String, CurrentObject> = HashMap::new();
@@ -120,7 +114,7 @@ pub fn reconcile(
         }
     }
 
-    ReconcileResult { plan }
+    plan
 }
 
 /// Extracts the trailing file name from a DAV href.
@@ -129,7 +123,7 @@ fn resource_name_from_href(href: &str) -> String {
 }
 
 /// Infers the object kind from a managed resource name.
-fn infer_kind(name: &str) -> String {
+pub(crate) fn infer_kind(name: &str) -> String {
     if name.contains("-summary-") {
         "member_summary".to_owned()
     } else {
@@ -138,7 +132,7 @@ fn infer_kind(name: &str) -> String {
 }
 
 /// Infers the numeric object id from a managed resource name.
-fn infer_object_id(name: &str) -> String {
+pub(crate) fn infer_object_id(name: &str) -> String {
     let without_ext = name.strip_suffix(".ics").unwrap_or(name);
     let digits = if let Some(pos) = without_ext.find("-issue-") {
         &without_ext[pos + "-issue-".len()..]
@@ -161,6 +155,7 @@ mod tests {
     };
 
     use super::*;
+    use crate::sync::reconciler::infer_object_id;
     use chrono::{NaiveDate, TimeZone, Utc};
 
     const SOURCE: &str = "alt-orchestra";
@@ -234,17 +229,16 @@ mod tests {
             etag: Some("\"e\"".into()),
             payload_hash: hash.into(),
             sequence: 1,
-            last_seen_run: "run-1".into(),
         }
     }
 
     #[test]
     fn empty_calendar_yields_creates_only() {
         let desired = desired_for(381);
-        let result = reconcile(SOURCE, &desired, &[], &[]);
-        assert_eq!(result.plan.creates.len(), desired.len());
-        assert!(result.plan.updates.is_empty());
-        assert!(result.plan.deletes.is_empty());
+        let plan = reconcile(SOURCE, &desired, &[], &[]);
+        assert_eq!(plan.creates.len(), desired.len());
+        assert!(plan.updates.is_empty());
+        assert!(plan.deletes.is_empty());
     }
 
     #[test]
@@ -254,12 +248,8 @@ mod tests {
             .iter()
             .map(|event| state_row(&event.name, &event.kind, &event.payload_hash))
             .collect();
-        let result = reconcile(SOURCE, &desired, &[], &state);
-        assert_eq!(
-            result.plan.operation_count(),
-            0,
-            "second run must be a no-op"
-        );
+        let plan = reconcile(SOURCE, &desired, &[], &state);
+        assert_eq!(plan.operation_count(), 0, "second run must be a no-op");
     }
 
     #[test]
@@ -269,18 +259,18 @@ mod tests {
             .iter()
             .map(|event| state_row(&event.name, &event.kind, "stale-hash"))
             .collect();
-        let result = reconcile(SOURCE, &desired, &[], &state);
-        assert_eq!(result.plan.updates.len(), desired.len());
-        assert!(result.plan.creates.is_empty());
+        let plan = reconcile(SOURCE, &desired, &[], &state);
+        assert_eq!(plan.updates.len(), desired.len());
+        assert!(plan.creates.is_empty());
     }
 
     #[test]
     fn stale_state_object_is_deleted() {
         let desired: Vec<DesiredEvent> = vec![];
         let state = vec![state_row("rm-alt-orchestra-issue-381.ics", "task", "hash")];
-        let result = reconcile(SOURCE, &desired, &[], &state);
-        assert_eq!(result.plan.deletes.len(), 1);
-        assert_eq!(result.plan.deletes[0].object_id, "381");
+        let plan = reconcile(SOURCE, &desired, &[], &state);
+        assert_eq!(plan.deletes.len(), 1);
+        assert_eq!(plan.deletes[0].object_id, "381");
     }
 
     #[test]
@@ -293,10 +283,10 @@ mod tests {
             etag: Some("\"live\"".into()),
             content_type: None,
         }];
-        let result = reconcile(SOURCE, &desired, &current, &[]);
+        let plan = reconcile(SOURCE, &desired, &current, &[]);
         // The task is present in the calendar -> update, not create; summary is new.
-        assert!(result.plan.updates.iter().any(|u| u.object_id == "381"));
-        assert!(!result.plan.creates.iter().any(|c| c.object_id == "381"));
+        assert!(plan.updates.iter().any(|u| u.object_id == "381"));
+        assert!(!plan.creates.iter().any(|c| c.object_id == "381"));
     }
 
     #[test]
@@ -307,8 +297,8 @@ mod tests {
             etag: Some("\"f\"".into()),
             content_type: None,
         };
-        let result = reconcile(SOURCE, &desired, &[foreign], &[]);
-        assert!(result.plan.deletes.is_empty());
+        let plan = reconcile(SOURCE, &desired, &[foreign], &[]);
+        assert!(plan.deletes.is_empty());
     }
 
     #[test]
@@ -319,8 +309,8 @@ mod tests {
             etag: Some("\"o\"".into()),
             content_type: None,
         };
-        let result = reconcile(SOURCE, &desired, &[other], &[]);
-        assert!(result.plan.deletes.is_empty());
+        let plan = reconcile(SOURCE, &desired, &[other], &[]);
+        assert!(plan.deletes.is_empty());
     }
 
     #[test]

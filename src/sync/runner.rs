@@ -3,12 +3,11 @@
 
 //! Orchestrates a single full synchronization cycle.
 
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use uuid::Uuid;
 
 use crate::{
     calendar::ColorPalette,
-    config::Config,
     domain::{Issue, TeamMember},
     error::Error,
     nextcloud::caldav::CalDavClient,
@@ -93,7 +92,44 @@ pub async fn run_sync_once(
     let started_at = now_rfc3339();
     state.start_run(&run_id, &started_at)?;
 
-    let result = reconcile_and_apply(params, caldav, state).await;
+    let desired = plan_desired_events(&PlanInput {
+        source_id: params.source_id,
+        redmine_base_url: params.redmine_base_url,
+        issues: params.issues,
+        team: params.team,
+        in_progress_status_ids: params.in_progress_status_ids,
+        today: params.today,
+        colors: params.colors,
+        dtstamp: Utc::now(),
+    });
+
+    // Current state from the live calendar and from SQLite. Only managed objects
+    // (correct prefix) are considered; foreign objects are never touched.
+    let listed = caldav.list_resources().await?;
+    let current: Vec<crate::nextcloud::multistatus::Resource> = listed
+        .into_iter()
+        .filter(|resource| {
+            resource
+                .href
+                .rsplit('/')
+                .next()
+                .is_some_and(|name| caldav.is_managed_name(name))
+        })
+        .collect();
+    let state_rows: Vec<ManagedObject> = state.list_managed(params.source_id)?;
+
+    let plan = reconcile(params.source_id, &desired, &current, &state_rows);
+
+    let result = if params.dry_run {
+        Ok(SyncOutcome {
+            fetched_issues: params.issues.len(),
+            created: plan.creates.len(),
+            updated: plan.updates.len(),
+            deleted: plan.deletes.len(),
+        })
+    } else {
+        apply_plan(params, caldav, state, &plan, &current, &state_rows).await
+    };
 
     match &result {
         Ok(outcome) => {
@@ -118,67 +154,6 @@ pub async fn run_sync_once(
     result
 }
 
-/// Computes the desired state, lists current objects, reconciles, and applies the plan.
-async fn reconcile_and_apply(
-    params: &RunParams<'_>,
-    caldav: &CalDavClient,
-    state: &StateRepository,
-) -> Result<SyncOutcome, Error> {
-    let desired = build_desired_state(params);
-
-    // Current state from the live calendar and from SQLite. Only managed objects
-    // (correct prefix) are considered; foreign objects are never touched.
-    let listed = caldav.list_resources().await?;
-    let current: Vec<crate::nextcloud::multistatus::Resource> = filter_managed(listed, caldav);
-    let state_rows: Vec<ManagedObject> = state.list_managed(params.source_id)?;
-
-    let result = reconcile(params.source_id, &desired, &current, &state_rows);
-    let plan = result.plan;
-
-    if params.dry_run {
-        return Ok(SyncOutcome {
-            fetched_issues: params.issues.len(),
-            created: plan.creates.len(),
-            updated: plan.updates.len(),
-            deleted: plan.deletes.len(),
-        });
-    }
-
-    apply_plan(params, caldav, state, &plan, &current, &state_rows).await
-}
-
-/// Builds the desired-state list from the run parameters.
-fn build_desired_state(params: &RunParams<'_>) -> Vec<DesiredEvent> {
-    let dtstamp = Utc::now();
-    plan_desired_events(&PlanInput {
-        source_id: params.source_id,
-        redmine_base_url: params.redmine_base_url,
-        issues: params.issues,
-        team: params.team,
-        in_progress_status_ids: params.in_progress_status_ids,
-        today: params.today,
-        colors: params.colors,
-        dtstamp,
-    })
-}
-
-/// Keeps only the managed resources (correct `rm-{source_id}-` prefix) from a listing.
-fn filter_managed(
-    listed: Vec<crate::nextcloud::multistatus::Resource>,
-    caldav: &CalDavClient,
-) -> Vec<crate::nextcloud::multistatus::Resource> {
-    listed
-        .into_iter()
-        .filter(|resource| {
-            resource
-                .href
-                .rsplit('/')
-                .next()
-                .is_some_and(|name| caldav.is_managed_name(name))
-        })
-        .collect()
-}
-
 /// Applies the reconciliation plan to CalDAV and SQLite.
 async fn apply_plan(
     params: &RunParams<'_>,
@@ -195,18 +170,12 @@ async fn apply_plan(
         deleted: 0,
     };
 
-    // ETag lookup for a resource name from the live listing, falling back to SQLite.
+    // ETag lookup for a resource name from the live listing.
     let etag_for = |name: &str| -> Option<String> {
         current
             .iter()
             .find(|resource| resource.href.rsplit('/').next().is_some_and(|n| n == name))
             .and_then(|resource| resource.etag.clone())
-            .or_else(|| {
-                state_rows
-                    .iter()
-                    .find(|row| row.object_id == object_id_of(name))
-                    .and_then(|row| row.etag.clone())
-            })
     };
     // Creates.
     for event in &plan.creates {
@@ -294,7 +263,6 @@ fn persist(
         etag: Some(etag),
         payload_hash: event.payload_hash.clone(),
         sequence,
-        last_seen_run: now_rfc3339(),
     })?;
     Ok(())
 }
@@ -306,42 +274,6 @@ fn existing_sequence(state_rows: &[ManagedObject], event: &DesiredEvent) -> u32 
         .map_or(1, |row| row.sequence.saturating_add(1))
 }
 
-/// Extracts the object id from a managed resource name.
-fn object_id_of(name: &str) -> String {
-    let without_ext = name.strip_suffix(".ics").unwrap_or(name);
-    if let Some(pos) = without_ext.find("-issue-") {
-        without_ext[pos + "-issue-".len()..]
-            .chars()
-            .take_while(char::is_ascii_digit)
-            .collect()
-    } else if let Some(pos) = without_ext.find("-summary-") {
-        without_ext[pos + "-summary-".len()..]
-            .chars()
-            .take_while(char::is_ascii_digit)
-            .collect()
-    } else {
-        String::new()
-    }
-}
-
 fn now_rfc3339() -> String {
     Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string()
-}
-
-/// Builds a [`ColorPalette`] from configuration.
-#[must_use]
-pub fn palette_from_config(config: &Config) -> ColorPalette {
-    ColorPalette {
-        free: config.colors.free.clone(),
-        low: config.colors.low.clone(),
-        normal: config.colors.normal.clone(),
-        high: config.colors.high.clone(),
-        overdue: config.colors.overdue.clone(),
-    }
-}
-
-/// Returns the current UTC time (helper for tests and callers).
-#[must_use]
-pub fn now() -> DateTime<Utc> {
-    Utc::now()
 }

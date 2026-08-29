@@ -30,7 +30,6 @@ CREATE TABLE IF NOT EXISTS managed_objects (
     etag           TEXT,
     payload_hash   TEXT NOT NULL,
     sequence       INTEGER NOT NULL DEFAULT 0,
-    last_seen_run  TEXT NOT NULL,
     updated_at     TEXT NOT NULL,
     PRIMARY KEY (source_id, object_kind, object_id)
 );

@@ -177,9 +177,8 @@ impl CalDavClient {
                             .map(str::to_owned);
                         return Ok(etag.unwrap_or_default());
                     }
-                    if matches!(status.as_u16(), 401 | 403) {
-                        tracing::warn!(%url, %status, "nextcloud authentication failed");
-                        return Err(Error::NextcloudAuthentication);
+                    if let Some(error) = Self::auth_error(&url, status) {
+                        return Err(error);
                     }
                     if is_retryable_status(status) && attempt < MAX_ATTEMPTS {
                         tracing::warn!(%url, %status, attempt, "caldav returned a retryable status");
@@ -248,9 +247,8 @@ impl CalDavClient {
                             .map(str::to_owned);
                         return Ok(new_etag.unwrap_or_default());
                     }
-                    if matches!(status.as_u16(), 401 | 403) {
-                        tracing::warn!(%url, %status, "nextcloud authentication failed");
-                        return Err(Error::NextcloudAuthentication);
+                    if let Some(error) = Self::auth_error(&url, status) {
+                        return Err(error);
                     }
                     if status.as_u16() == 412 {
                         if !retried {
@@ -313,9 +311,8 @@ impl CalDavClient {
                     if matches!(status.as_u16(), 200 | 204) {
                         return Ok(());
                     }
-                    if matches!(status.as_u16(), 401 | 403) {
-                        tracing::warn!(%url, %status, "nextcloud authentication failed");
-                        return Err(Error::NextcloudAuthentication);
+                    if let Some(error) = Self::auth_error(&url, status) {
+                        return Err(error);
                     }
                     if status.as_u16() == 412 {
                         if !retried {
@@ -377,9 +374,8 @@ impl CalDavClient {
         match result {
             Ok(response) => {
                 let status = response.status();
-                if matches!(status.as_u16(), 401 | 403) {
-                    tracing::warn!(%url, %status, "nextcloud authentication failed");
-                    return Err(Error::NextcloudAuthentication);
+                if let Some(error) = Self::auth_error(&url, status) {
+                    return Err(error);
                 }
                 if !status.is_success() {
                     let body = response.text().await.unwrap_or_default();
@@ -401,7 +397,7 @@ impl CalDavClient {
     /// Returns `true` when the fetched resource body carries both ownership
     /// markers this service writes (`X-SYNC-OWNER` and `X-REDMINE-SOURCE-ID`).
     #[must_use]
-    pub fn is_owned_payload(&self, payload: &str) -> bool {
+    pub(crate) fn is_owned_payload(&self, payload: &str) -> bool {
         let has_owner = payload
             .lines()
             .any(|line| line.trim_end() == "X-SYNC-OWNER:redmine-nextcloud-sync");
@@ -476,9 +472,8 @@ impl CalDavClient {
                             Error::CalDavProtocol(format!("PROPFIND read body failed: {source}"))
                         });
                     }
-                    if matches!(status.as_u16(), 401 | 403) {
-                        tracing::warn!(url = %self.inner.calendar_url, %status, "nextcloud authentication failed");
-                        return Err(Error::NextcloudAuthentication);
+                    if let Some(error) = Self::auth_error(&self.inner.calendar_url, status) {
+                        return Err(error);
                     }
                     if is_retryable_status(status) && attempt < MAX_ATTEMPTS {
                         tracing::warn!(url = %self.inner.calendar_url, %status, attempt, "caldav returned a retryable status");
@@ -506,6 +501,16 @@ impl CalDavClient {
                     });
                 }
             }
+        }
+    }
+
+    /// Maps a 401/403 response to an authentication error; `None` otherwise.
+    fn auth_error(url: &Url, status: reqwest::StatusCode) -> Option<Error> {
+        if matches!(status.as_u16(), 401 | 403) {
+            tracing::warn!(%url, %status, "nextcloud authentication failed");
+            Some(Error::NextcloudAuthentication)
+        } else {
+            None
         }
     }
 

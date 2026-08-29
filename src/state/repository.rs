@@ -18,7 +18,6 @@ pub struct ManagedObject {
     /// SHA-256 hex digest of the normalized iCalendar payload.
     pub payload_hash: String,
     pub sequence: u32,
-    pub last_seen_run: String,
 }
 
 /// Counters recorded when a sync run finishes.
@@ -28,20 +27,6 @@ pub struct RunCounters {
     pub created_objects: Option<i64>,
     pub updated_objects: Option<i64>,
     pub deleted_objects: Option<i64>,
-}
-
-/// A row in the sync run journal.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SyncRun {
-    pub run_id: String,
-    pub started_at: String,
-    pub finished_at: Option<String>,
-    pub status: String,
-    pub fetched_issues: Option<i64>,
-    pub created_objects: Option<i64>,
-    pub updated_objects: Option<i64>,
-    pub deleted_objects: Option<i64>,
-    pub error_message: Option<String>,
 }
 
 /// Typed errors for the state layer.
@@ -113,8 +98,7 @@ impl StateRepository {
     /// Returns [`StateError::Sqlite`] when the query fails.
     pub fn list_managed(&self, source_id: &str) -> Result<Vec<ManagedObject>, StateError> {
         let mut statement = self.connection.prepare(
-            "SELECT source_id, object_kind, object_id, href, uid, etag, payload_hash, sequence,
-                        last_seen_run
+            "SELECT source_id, object_kind, object_id, href, uid, etag, payload_hash, sequence
                  FROM managed_objects WHERE source_id = ?1",
         )?;
         let rows = statement.query_map(params![source_id], row_to_managed_object)?;
@@ -130,15 +114,14 @@ impl StateRepository {
         self.connection.execute(
             r"INSERT INTO managed_objects (
                 source_id, object_kind, object_id, href, uid, etag, payload_hash,
-                sequence, last_seen_run, updated_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, datetime('now'))
+                sequence, updated_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, datetime('now'))
             ON CONFLICT (source_id, object_kind, object_id) DO UPDATE SET
                 href = excluded.href,
                 uid = excluded.uid,
                 etag = excluded.etag,
                 payload_hash = excluded.payload_hash,
                 sequence = excluded.sequence,
-                last_seen_run = excluded.last_seen_run,
                 updated_at = datetime('now');
             ",
             params![
@@ -150,7 +133,6 @@ impl StateRepository {
                 object.etag,
                 object.payload_hash,
                 i64::from(object.sequence),
-                object.last_seen_run,
             ],
         )?;
         Ok(())
@@ -213,24 +195,6 @@ impl StateRepository {
         )?;
         Ok(())
     }
-
-    /// Returns the most recent successful run, if any. Used by readiness checks.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`StateError::Sqlite`] when the query fails.
-    pub fn last_successful_run(&self) -> Result<Option<SyncRun>, StateError> {
-        let mut statement = self.connection.prepare(
-            "SELECT run_id, started_at, finished_at, status, fetched_issues, created_objects,
-                    updated_objects, deleted_objects, error_message
-             FROM sync_runs WHERE status = 'success' ORDER BY started_at DESC LIMIT 1",
-        )?;
-        let mut rows = statement.query_map([], row_to_sync_run)?;
-        match rows.next() {
-            Some(row) => Ok(Some(row?)),
-            None => Ok(None),
-        }
-    }
 }
 
 fn row_to_managed_object(row: &rusqlite::Row<'_>) -> rusqlite::Result<ManagedObject> {
@@ -243,21 +207,6 @@ fn row_to_managed_object(row: &rusqlite::Row<'_>) -> rusqlite::Result<ManagedObj
         etag: row.get(5)?,
         payload_hash: row.get(6)?,
         sequence: row.get::<_, i64>(7)?.try_into().unwrap_or(0),
-        last_seen_run: row.get(8)?,
-    })
-}
-
-fn row_to_sync_run(row: &rusqlite::Row<'_>) -> rusqlite::Result<SyncRun> {
-    Ok(SyncRun {
-        run_id: row.get(0)?,
-        started_at: row.get(1)?,
-        finished_at: row.get(2)?,
-        status: row.get(3)?,
-        fetched_issues: row.get(4)?,
-        created_objects: row.get(5)?,
-        updated_objects: row.get(6)?,
-        deleted_objects: row.get(7)?,
-        error_message: row.get(8)?,
     })
 }
 
@@ -284,7 +233,6 @@ mod tests {
             etag: Some("\"etag\"".to_owned()),
             payload_hash: hash.to_owned(),
             sequence: 1,
-            last_seen_run: "run-1".to_owned(),
         }
     }
 
@@ -328,39 +276,5 @@ mod tests {
         repo.delete_managed("alt-orchestra", "task", "381")
             .expect("delete");
         assert!(repo.list_managed("alt-orchestra").expect("list").is_empty());
-    }
-
-    #[test]
-    fn run_journal_records_success() {
-        let repo = repo();
-        repo.start_run("run-1", "2026-07-25T10:00:00Z")
-            .expect("start");
-        repo.finish_run(
-            "run-1",
-            "success",
-            RunCounters {
-                fetched_issues: Some(18),
-                created_objects: Some(2),
-                updated_objects: Some(3),
-                deleted_objects: Some(1),
-            },
-            None,
-        )
-        .expect("finish");
-
-        let last = repo.last_successful_run().expect("query").expect("a run");
-        assert_eq!(last.run_id, "run-1");
-        assert_eq!(last.fetched_issues, Some(18));
-        assert_eq!(last.deleted_objects, Some(1));
-    }
-
-    #[test]
-    fn last_successful_run_is_none_without_success() {
-        let repo = repo();
-        repo.start_run("run-1", "2026-07-25T10:00:00Z")
-            .expect("start");
-        repo.finish_run("run-1", "failure", RunCounters::default(), Some("boom"))
-            .expect("finish");
-        assert!(repo.last_successful_run().expect("query").is_none());
     }
 }

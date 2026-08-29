@@ -168,7 +168,13 @@ pub fn hash_payload(ics: &str) -> String {
     let normalized = normalize_for_hash(ics);
     let mut hasher = Sha256::new();
     hasher.update(normalized.as_bytes());
-    hex_lower(&hasher.finalize())
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write;
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
 }
 
 /// Removes volatile iCalendar lines so equal logical content hashes identically.
@@ -180,15 +186,6 @@ fn normalize_for_hash(ics: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
-}
-
-fn hex_lower(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        use std::fmt::Write;
-        let _ = write!(out, "{byte:02x}");
-    }
-    out
 }
 
 #[cfg(test)]
