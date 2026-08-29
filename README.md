@@ -105,9 +105,12 @@ Nextcloud. Redmine остаётся единственным источнико�
 - упаковка для ALT Linux: systemd unit с hardening, sysusers.d, tmpfiles.d,
   пример `/etc/sysconfig` (секреты, `0600`), RPM spec; документация в `docs/`.
 
-Helm-чарт для Kubernetes находится в каталоге `chart/` (базовый чарт с
-ConfigMap, Secret, Deployment и Service; образы берутся исключительно из
-`registry.altlinux.org`).
+Dockerfile (multi-stage на ALT p11: builder + distroless-base runtime,
+non-root UID 65532) находится в корне репозитория; runtime-контракт зафиксирован
+в `docs/container-contract.md`. Helm-чарт для Kubernetes — в каталоге
+`charts/redmine-nextcloud-sync/` (singleton Deployment со стратегией Recreate,
+ConfigMap, existing Secret, PVC, probes, ServiceMonitor, NetworkPolicy, render-
+tесты; образы берутся исключительно из `registry.altlinux.org`).
 
 ## Пайплайн синхронизации
 
