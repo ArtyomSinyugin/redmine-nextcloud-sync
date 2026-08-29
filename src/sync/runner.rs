@@ -156,7 +156,7 @@ async fn build_plan(
             dtstamp: params.dtstamp,
         },
         &workload,
-    );
+    )?;
 
     // Current state from the live calendar and from SQLite. Only managed objects
     // (correct prefix) are considered; foreign objects are never touched.

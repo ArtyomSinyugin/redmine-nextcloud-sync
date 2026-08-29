@@ -426,11 +426,9 @@ fn render_calendar(uid: String, event: Event) -> EventPayload {
     calendar.append_property(Property::new("CALSCALE", "GREGORIAN"));
     calendar.push(event);
     let mut ics = calendar.to_string();
-    // The serializer terminates the last line with a bare LF; normalize it to
-    // CRLF so the whole document uses RFC 5545 line endings.
-    if ics.ends_with('\n') && !ics.ends_with("\r\n") {
-        ics.push('\r');
-    }
+    let content_len = ics.trim_end_matches(['\r', '\n']).len();
+    ics.truncate(content_len);
+    ics.push_str("\r\n");
     EventPayload { uid, ics }
 }
 
@@ -527,10 +525,14 @@ mod tests {
     fn renders_full_document_with_crlf_endings() {
         let payload = task_payload(false);
         assert!(payload.ics.starts_with("BEGIN:VCALENDAR\r\n"));
-        let tail = &payload.ics[payload.ics.len().saturating_sub(20)..];
+        assert!(payload.ics.ends_with("END:VCALENDAR\r\n"));
+        assert!(!payload.ics.ends_with("\r\n\r\n"));
         assert!(
-            payload.ics.ends_with("END:VCALENDAR\r\n") || payload.ics.ends_with("END:VCALENDAR\r"),
-            "unexpected tail: {tail:?}"
+            !payload
+                .ics
+                .as_bytes()
+                .windows(2)
+                .any(|pair| pair == b"\n\r")
         );
         // Every LF must be part of a CRLF pair: no bare line feeds allowed.
         let without_crlf = payload.ics.replace("\r\n", "");

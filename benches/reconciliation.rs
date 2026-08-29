@@ -77,7 +77,7 @@ fn run_reconciliation(count: usize) {
     };
     let snapshot =
         redmine_nextcloud_sync::domain::calculate_workload(&issues, &team, &[3], input.today);
-    let desired = plan_desired_events(&input, &snapshot);
+    let desired = plan_desired_events(&input, &snapshot).expect("valid plan");
 
     // Second run: identical state -> no-op path (the hot case in production).
     let current: Vec<Resource> = desired

@@ -286,7 +286,7 @@ mod tests {
             input.in_progress_status_ids,
             input.today,
         );
-        plan_desired_events(&input, &snapshot)
+        plan_desired_events(&input, &snapshot).expect("valid plan")
     }
 
     fn state_row(name: &str, kind: &str, hash: &str) -> ManagedObject {

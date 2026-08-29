@@ -69,11 +69,15 @@ pub struct SyncPlan {
 /// Task events are built only for issues with a valid all-day range; issues
 /// without dates (or with an invalid range) still contribute to the member
 /// summary and diagnostics but produce no task event of their own.
-#[must_use]
+///
+/// # Errors
+///
+/// Returns an error when a calendar object cannot be built for a reason other
+/// than the two expected data-quality cases described above.
 pub fn plan_desired_events(
     input: &PlanInput<'_>,
     snapshot: &WorkloadSnapshot,
-) -> Vec<DesiredEvent> {
+) -> Result<Vec<DesiredEvent>, crate::error::Error> {
     // Task events are resolved through the snapshot's one-pass issue index.
     let issues = input.issues;
 
@@ -91,16 +95,16 @@ pub fn plan_desired_events(
             last_modified: input.dtstamp,
             sequence: 0,
         };
-        if let Ok(summary) = build_member_summary_event(
+        let summary = build_member_summary_event(
             &member_workload.member,
             &member_workload.active_issue_ids,
             member_workload.overdue_issue_count,
             input.today,
             input.colors,
             summary_ctx,
-        ) {
-            desired.push(desired_from_spec(summary));
-        }
+        )
+        .map_err(|error| crate::error::Error::CalendarPayload(error.to_string()))?;
+        desired.push(desired_from_spec(summary));
 
         // One task event per active issue that has a valid date range.
         for &issue_id in &member_workload.active_issue_ids {
@@ -116,7 +120,7 @@ pub fn plan_desired_events(
                 last_modified: input.dtstamp,
                 sequence: 0,
             };
-            if let Ok(task) = build_task_event(
+            match build_task_event(
                 issue,
                 &member_workload.member,
                 level,
@@ -125,14 +129,23 @@ pub fn plan_desired_events(
                 input.colors,
                 task_ctx,
             ) {
-                desired.push(desired_from_spec(task));
+                Ok(task) => desired.push(desired_from_spec(task)),
+                Err(
+                    crate::calendar::CalendarError::IssueWithoutDates
+                    | crate::calendar::CalendarError::IssueDate(
+                        crate::domain::IssueDateError::StartAfterDue { .. },
+                    ),
+                ) => {}
+                Err(error) => {
+                    return Err(crate::error::Error::CalendarPayload(error.to_string()));
+                }
             }
             // Issues without dates or with an invalid range are intentionally
             // not turned into a task event; they remain visible in the summary.
         }
     }
 
-    desired
+    Ok(desired)
 }
 
 fn desired_from_spec(spec: crate::calendar::EventSpec) -> DesiredEvent {
@@ -207,7 +220,7 @@ mod tests {
     }
 
     /// Builds the desired events for a one-member team with the given issues.
-    fn plan(issues: &[Issue]) -> Vec<DesiredEvent> {
+    fn plan_result(issues: &[Issue]) -> Result<Vec<DesiredEvent>, crate::error::Error> {
         let team = vec![member(17)];
         let input = PlanInput {
             source_id: "alt-orchestra",
@@ -224,6 +237,10 @@ mod tests {
         };
         let snapshot = crate::domain::calculate_workload(issues, &team, &[3], date(25));
         plan_desired_events(&input, &snapshot)
+    }
+
+    fn plan(issues: &[Issue]) -> Vec<DesiredEvent> {
+        plan_result(issues).expect("valid plan")
     }
 
     #[test]
@@ -255,6 +272,15 @@ mod tests {
         let plan = plan(&issues);
         assert_eq!(plan.len(), 1);
         assert_eq!(plan[0].kind, "member_summary");
+    }
+
+    #[test]
+    fn propagates_unexpected_task_calendar_errors() {
+        let issues = vec![issue(381, Some(17), Some(NaiveDate::MAX))];
+        assert!(matches!(
+            plan_result(&issues),
+            Err(crate::error::Error::CalendarPayload(_))
+        ));
     }
 
     #[test]
