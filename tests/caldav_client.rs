@@ -334,3 +334,59 @@ async fn etag_conflict_returns_error_after_retry() {
         "expected CalDavConflict after persistent 412, got {result:?}"
     );
 }
+
+#[tokio::test]
+async fn update_resource_retries_on_server_error() {
+    let server = MockServer::start().await;
+    let path = "/remote.php/dav/calendars/redmine-sync/team/rm-alt-orchestra-issue-381.ics";
+
+    // First PUT returns 503, the retry succeeds with a fresh ETag.
+    Mock::given(method("PUT"))
+        .and(path_regex(path))
+        .respond_with(ResponseTemplate::new(503))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path_regex(path))
+        .respond_with(ResponseTemplate::new(204).insert_header("ETag", "\"new-etag\""))
+        .mount(&server)
+        .await;
+
+    let client = client(&server.uri());
+    let etag = client
+        .update_resource(
+            "rm-alt-orchestra-issue-381.ics",
+            "\"old-etag\"",
+            OWNED_PAYLOAD,
+        )
+        .await
+        .expect("update should succeed after one 503 retry");
+
+    assert_eq!(etag, "\"new-etag\"");
+}
+
+#[tokio::test]
+async fn delete_resource_retries_on_server_error() {
+    let server = MockServer::start().await;
+    let path = "/remote.php/dav/calendars/redmine-sync/team/rm-alt-orchestra-issue-381.ics";
+
+    // First DELETE returns 502, the retry succeeds.
+    Mock::given(method("DELETE"))
+        .and(path_regex(path))
+        .respond_with(ResponseTemplate::new(502))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("DELETE"))
+        .and(path_regex(path))
+        .respond_with(ResponseTemplate::new(204))
+        .mount(&server)
+        .await;
+
+    let client = client(&server.uri());
+    client
+        .delete_resource("rm-alt-orchestra-issue-381.ics", "\"etag\"")
+        .await
+        .expect("delete should succeed after one 502 retry");
+}

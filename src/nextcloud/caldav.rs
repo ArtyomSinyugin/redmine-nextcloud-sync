@@ -218,7 +218,8 @@ impl CalDavClient {
     }
 
     /// Updates an existing calendar object using the provided ETag.
-    /// On `412` (`Precondition Failed`), re-fetches the ETag and retries once.
+    /// On `412` (`Precondition Failed`), re-fetches the ETag and retries once;
+    /// transport failures and 429/5xx follow the shared retry policy.
     ///
     /// # Errors
     ///
@@ -233,18 +234,29 @@ impl CalDavClient {
         self.ensure_owned_payload(payload)?;
         let url = self.resource_url(name)?;
         let mut current_etag = etag.to_owned();
+        let payload_body = payload.to_owned();
         let mut retried = false;
 
         for _ in 0..2 {
-            let result = self
-                .authenticated(self.inner.http.put(url.clone()))
-                .header("Content-Type", "text/calendar; charset=utf-8")
-                .header("If-Match", &current_etag)
-                .body(payload.to_owned())
-                .send()
-                .await;
-
-            match result {
+            match self
+                .send_with_retries(|| {
+                    let url = url.clone();
+                    let etag = current_etag.clone();
+                    let inner = Arc::clone(&self.inner);
+                    let body = payload_body.clone();
+                    Box::pin(async move {
+                        inner
+                            .http
+                            .put(url)
+                            .header("Content-Type", "text/calendar; charset=utf-8")
+                            .header("If-Match", &etag)
+                            .body(body)
+                            .send()
+                            .await
+                    })
+                })
+                .await
+            {
                 Ok(response) => {
                     let status = response.status();
                     if matches!(status.as_u16(), 200 | 204) {
@@ -254,9 +266,6 @@ impl CalDavClient {
                             .and_then(|v| v.to_str().ok())
                             .map(str::to_owned);
                         return Ok(new_etag.unwrap_or_default());
-                    }
-                    if let Some(error) = Self::auth_error(&url, status) {
-                        return Err(error);
                     }
                     if status.as_u16() == 412 {
                         if !retried {
@@ -276,16 +285,7 @@ impl CalDavClient {
                         crate::error::truncate_error_body(&body)
                     )));
                 }
-                Err(source) => {
-                    if (source.is_connect() || source.is_timeout()) && !retried {
-                        retried = true;
-                        continue;
-                    }
-                    return Err(Error::CalDavRequest {
-                        url: url.to_string(),
-                        source,
-                    });
-                }
+                Err(error) => return Err(error),
             }
         }
 
@@ -295,7 +295,8 @@ impl CalDavClient {
     }
 
     /// Deletes a calendar object using the provided ETag.
-    /// On `412` (`Precondition Failed`), re-fetches the ETag and retries once.
+    /// On `412` (`Precondition Failed`), re-fetches the ETag and retries once;
+    /// transport failures and 429/5xx follow the shared retry policy.
     ///
     /// # Errors
     ///
@@ -307,20 +308,26 @@ impl CalDavClient {
         let mut retried = false;
 
         for _ in 0..2 {
-            let result = self
-                .authenticated(self.inner.http.delete(url.clone()))
-                .header("If-Match", &current_etag)
-                .send()
-                .await;
-
-            match result {
+            match self
+                .send_with_retries(|| {
+                    let url = url.clone();
+                    let etag = current_etag.clone();
+                    let inner = Arc::clone(&self.inner);
+                    Box::pin(async move {
+                        inner
+                            .http
+                            .delete(url)
+                            .header("If-Match", &etag)
+                            .send()
+                            .await
+                    })
+                })
+                .await
+            {
                 Ok(response) => {
                     let status = response.status();
                     if matches!(status.as_u16(), 200 | 204) {
                         return Ok(());
-                    }
-                    if let Some(error) = Self::auth_error(&url, status) {
-                        return Err(error);
                     }
                     if status.as_u16() == 412 {
                         if !retried {
@@ -340,16 +347,7 @@ impl CalDavClient {
                         crate::error::truncate_error_body(&body)
                     )));
                 }
-                Err(source) => {
-                    if (source.is_connect() || source.is_timeout()) && !retried {
-                        retried = true;
-                        continue;
-                    }
-                    return Err(Error::CalDavRequest {
-                        url: url.to_string(),
-                        source,
-                    });
-                }
+                Err(error) => return Err(error),
             }
         }
 
@@ -527,6 +525,53 @@ impl CalDavClient {
             &self.inner.username,
             Some(self.inner.app_password.expose_secret()),
         )
+    }
+
+    /// Sends a request with the shared transport retry policy (connect/timeout
+    /// errors, 429 and 5xx with backoff and `Retry-After`), mapping 401/403 to
+    /// [`Error::NextcloudAuthentication`].
+    async fn send_with_retries(
+        &self,
+        build: impl Fn() -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = reqwest::Result<reqwest::Response>>
+                    + Send
+                    + 'static,
+            >,
+        >,
+    ) -> Result<reqwest::Response, Error> {
+        let url = self.inner.calendar_url.clone();
+        let mut attempt = 1u32;
+
+        loop {
+            match build().await {
+                Ok(response) => {
+                    let status = response.status();
+                    if let Some(error) = Self::auth_error(&url, status) {
+                        return Err(error);
+                    }
+                    if is_retryable_status(status) && attempt < MAX_ATTEMPTS {
+                        tracing::warn!(%url, %status, attempt, "caldav returned a retryable status");
+                        sleep_before_retry(attempt, response.headers()).await;
+                        attempt += 1;
+                        continue;
+                    }
+                    return Ok(response);
+                }
+                Err(source) => {
+                    if (source.is_connect() || source.is_timeout()) && attempt < MAX_ATTEMPTS {
+                        tracing::warn!(%url, %source, attempt, "caldav request failed, retrying");
+                        sleep_before_retry(attempt, &reqwest::header::HeaderMap::new()).await;
+                        attempt += 1;
+                        continue;
+                    }
+                    return Err(Error::CalDavRequest {
+                        url: url.to_string(),
+                        source,
+                    });
+                }
+            }
+        }
     }
 
     fn resource_url(&self, name: &str) -> Result<Url, Error> {
