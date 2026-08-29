@@ -13,6 +13,8 @@ pub struct Resource {
     pub etag: Option<EntityTag>,
     /// `DAV:getcontenttype` value, if present.
     pub content_type: Option<String>,
+    /// `calendar-data` body when the property was requested (calendar-query REPORT).
+    pub calendar_data: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -41,6 +43,8 @@ struct DavProperties {
     getetag: Option<String>,
     #[serde(default)]
     getcontenttype: Option<String>,
+    #[serde(rename = "calendar-data", default)]
+    calendar_data: Option<String>,
 }
 
 /// Parse resources whose DAV property set has a successful HTTP status.
@@ -73,6 +77,7 @@ pub fn parse_multistatus(xml: &str) -> Result<Vec<Resource>, String> {
                 href: response.href,
                 etag,
                 content_type: properties.getcontenttype,
+                calendar_data: properties.calendar_data,
             }
         })
         .collect())

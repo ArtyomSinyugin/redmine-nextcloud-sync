@@ -45,6 +45,10 @@ pub enum Error {
     CalDavProtocol(String),
     #[error("server did not return an entity tag for {resource}: a missing ETag cannot be stored")]
     MissingEntityTag { resource: String },
+    #[error(
+        "caldav conflict: remote object {name} is owned by another source or integration; refusing to modify it"
+    )]
+    OwnershipConflict { name: String },
     #[error("caldav conflict: {0}")]
     CalDavConflict(String),
     #[error("generated calendar payload is invalid: {0}")]

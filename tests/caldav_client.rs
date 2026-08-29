@@ -76,7 +76,7 @@ fn propfind_depth_0_response() -> ResponseTemplate {
         )
 }
 
-fn propfind_depth_1_response() -> ResponseTemplate {
+fn calendar_query_response() -> ResponseTemplate {
     ResponseTemplate::new(207)
         .insert_header("Content-Type", "application/xml; charset=utf-8")
         .set_body_string(
@@ -98,6 +98,7 @@ fn propfind_depth_1_response() -> ResponseTemplate {
       <d:prop>
         <d:getetag>"obj-1"</d:getetag>
         <d:getcontenttype>text/calendar</d:getcontenttype>
+        <c:calendar-data xmlns:c="urn:ietf:params:xml:ns:caldav">BEGIN:VCALENDAR\r\nUID:rm-alt-orchestra-issue-381@redmine-nextcloud-sync\r\nEND:VCALENDAR</c:calendar-data>
       </d:prop>
       <d:status>HTTP/1.1 200 OK</d:status>
     </d:propstat>
@@ -135,14 +136,14 @@ async fn check_calendar_sends_propfind_depth_0() {
 }
 
 #[tokio::test]
-async fn list_resources_sends_propfind_depth_1_and_returns_all_objects() {
+async fn list_resources_sends_calendar_query_report_and_returns_all_objects() {
     let server = MockServer::start().await;
 
-    Mock::given(method("PROPFIND"))
+    Mock::given(method("REPORT"))
         .and(path_regex("/remote.php/dav/calendars/redmine-sync/team/.*"))
         .and(header("Depth", "1"))
         .and(header("Authorization", AUTH))
-        .respond_with(propfind_depth_1_response())
+        .respond_with(calendar_query_response())
         .expect(1)
         .mount(&server)
         .await;
@@ -151,15 +152,15 @@ async fn list_resources_sends_propfind_depth_1_and_returns_all_objects() {
     let resources = client.list_resources().await.expect("list must succeed");
     // Calendar root + 2 child objects.
     assert_eq!(resources.len(), 3);
+    let task = resources
+        .iter()
+        .find(|r| r.href.ends_with("rm-alt-orchestra-issue-381.ics"))
+        .expect("task present");
+    // The REPORT returns the full calendar-data body in one request.
     assert!(
-        resources
-            .iter()
-            .any(|r| r.href.ends_with("rm-alt-orchestra-issue-381.ics"))
-    );
-    assert!(
-        resources
-            .iter()
-            .any(|r| r.href.ends_with("manual-meeting.ics"))
+        task.calendar_data
+            .as_deref()
+            .is_some_and(|d| d.contains("BEGIN:VCALENDAR"))
     );
 }
 
@@ -275,13 +276,16 @@ async fn not_found_returns_protocol_error() {
 }
 
 #[test]
-fn is_managed_name_checks_prefix() {
+fn is_managed_name_is_strict() {
     let client = client("http://127.0.0.1:1");
 
     assert!(client.is_managed_name("rm-alt-orchestra-issue-381.ics"));
     assert!(client.is_managed_name("rm-alt-orchestra-summary-17.ics"));
     assert!(!client.is_managed_name("manual-meeting.ics"));
     assert!(!client.is_managed_name("rm-other-source-issue-1.ics"));
+    // Prefix-only matches are not canonical managed names.
+    assert!(!client.is_managed_name("rm-alt-orchestra-issue-381-copy.ics"));
+    assert!(!client.is_managed_name("rm-alt-orchestra-issue-381x.ics"));
 }
 
 #[tokio::test]
@@ -293,6 +297,15 @@ async fn refuses_unmanaged_name_and_unowned_payload_without_network_access() {
         .await;
     assert!(matches!(
         unmanaged,
+        Err(redmine_nextcloud_sync::error::Error::CalDavConflict(_))
+    ));
+
+    // A prefix-only name (trailing garbage) is not canonical: refused without network.
+    let garbage = client
+        .delete_resource("rm-alt-orchestra-issue-381-copy.ics", &etag("\"etag\""))
+        .await;
+    assert!(matches!(
+        garbage,
         Err(redmine_nextcloud_sync::error::Error::CalDavConflict(_))
     ));
 

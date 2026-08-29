@@ -52,7 +52,8 @@ Nextcloud. Redmine остаётся единственным источнико�
     отдельным набором `contains`-проверок;
 - CalDAV-клиент для Nextcloud DAV endpoint:
   - `PROPFIND` Depth 0 для проверки существования календаря и аутентификации;
-  - `PROPFIND` Depth 1 для перечисления объектов с ETag и content-type;
+  - CalDAV `calendar-query` REPORT: за один запрос — href, ETag и полное
+    содержимое (`calendar-data`) всех объектов календаря (без N+1-запросов);
   - создание ресурса: `PUT` с `If-None-Match: *`;
   - обновление: `PUT` с `If-Match: "<etag>"`; при `412 Precondition Failed`
     повторное получение ETag и одна повторная попытка;

@@ -8,10 +8,12 @@
 //! calendar (and SQLite) to derive a minimal set of create/update/delete
 //! operations. Deletions are only permitted after a *complete* snapshot.
 
+mod managed_name;
 mod planner;
 mod reconciler;
 pub mod runner;
 
+pub use managed_name::{ManagedKind, ManagedResourceName};
 pub use planner::{
     DesiredEvent, PlanInput, PlannedDelete, SyncPlan, hash_payload, plan_desired_events,
 };

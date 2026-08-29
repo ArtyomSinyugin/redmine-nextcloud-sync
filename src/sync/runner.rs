@@ -154,17 +154,7 @@ async fn reconcile_once(
 
     // Current state from the live calendar and from SQLite. Only managed objects
     // (correct prefix) are considered; foreign objects are never touched.
-    let listed = caldav.list_resources().await?;
-    let current: Vec<crate::nextcloud::multistatus::Resource> = listed
-        .into_iter()
-        .filter(|resource| {
-            resource
-                .href
-                .rsplit('/')
-                .next()
-                .is_some_and(|name| caldav.is_managed_name(name))
-        })
-        .collect();
+    let current: Vec<crate::nextcloud::multistatus::Resource> = caldav.list_resources().await?;
     let state_rows: Vec<ManagedObject> = state.list_managed(params.source_id)?;
 
     let plan = reconcile(params.source_id, desired, &current, &state_rows)?;
@@ -202,10 +192,6 @@ async fn apply_plan(
     // Every update/delete in the plan refers to a resource observed in the live
     // listing; a missing ETag is an error, never a silent skip.
     let etags = index_etags(current)?;
-    let state_keys: std::collections::HashSet<(String, String)> = state_rows
-        .iter()
-        .map(|row| (row.object_kind.clone(), row.object_id.clone()))
-        .collect();
     for orphan in &plan.orphaned_state {
         state.delete_managed(params.source_id, &orphan.kind, &orphan.object_id)?;
     }
@@ -222,13 +208,35 @@ async fn apply_plan(
         persist(state, params.source_id, &event, etag)?;
         outcome.created += 1;
     }
+    let state_keys: std::collections::HashSet<(String, String)> = state_rows
+        .iter()
+        .map(|row| (row.object_kind.clone(), row.object_id.clone()))
+        .collect();
     let mut updates = stream::iter(plan.updates)
         .map(|event| {
             let etag = live_etag(&etags, &event.name)?;
-            Ok::<_, Error>((event, etag))
+            let confirmed = state_keys
+                .iter()
+                .any(|(kind, id)| kind == &event.kind && id == &event.object_id);
+            Ok::<_, Error>((event, etag, confirmed))
         })
         .map(|item| async move {
-            let (event, etag) = item?;
+            let (event, etag, confirmed) = item?;
+            if !confirmed {
+                // No confirming SQLite row: prove ownership from the live
+                // payload before overwriting it.
+                match caldav.get_resource(&event.name).await {
+                    Ok(body) if caldav.is_owned_payload(&body) => {}
+                    Ok(_) => {
+                        tracing::warn!(name = %event.name, "refusing to update unowned object");
+                        return Err(Error::OwnershipConflict { name: event.name.clone() });
+                    }
+                    Err(error) => {
+                        tracing::warn!(name = %event.name, %error, "could not verify ownership before update; skipping");
+                        return Err(error);
+                    }
+                }
+            }
             let result = caldav.update_resource(&event.name, &etag, &event.ics).await;
             crate::telemetry::record_caldav("update", result.is_ok());
             result.map(|new_etag| (event, new_etag))
@@ -242,23 +250,21 @@ async fn apply_plan(
     let mut deletes = stream::iter(plan.deletes)
         .map(|deletion| {
             let etag = live_etag(&etags, &deletion.name)?;
-            let confirmed = state_keys
-                .contains(&(deletion.kind.clone(), deletion.object_id.clone()));
-            Ok::<_, Error>((deletion, etag, confirmed))
+            Ok::<_, Error>((deletion, etag))
         })
         .map(|item| async move {
-            let (deletion, etag, confirmed) = item?;
-            if !confirmed {
-                match caldav.get_resource(&deletion.name).await {
-                    Ok(body) if caldav.is_owned_payload(&body) => {}
-                    Ok(_) => {
-                        tracing::warn!(name = %deletion.name, "refusing to delete unowned object");
-                        return Ok(None);
-                    }
-                    Err(error) => {
-                        tracing::warn!(name = %deletion.name, %error, "could not verify ownership before delete; skipping");
-                        return Ok(None);
-                    }
+            let (deletion, etag) = item?;
+            // A SQLite row is metadata, not proof of ownership: the live
+            // payload must carry both ownership markers before any DELETE.
+            match caldav.get_resource(&deletion.name).await {
+                Ok(body) if caldav.is_owned_payload(&body) => {}
+                Ok(_) => {
+                    tracing::warn!(name = %deletion.name, "refusing to delete unowned object");
+                    return Ok(None);
+                }
+                Err(error) => {
+                    tracing::warn!(name = %deletion.name, %error, "could not verify ownership before delete; skipping");
+                    return Ok(None);
                 }
             }
             let result = caldav.delete_resource(&deletion.name, &etag).await;

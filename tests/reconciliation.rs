@@ -110,7 +110,14 @@ fn params(issues: Vec<Issue>) -> OwnedRunParams {
     }
 }
 
-/// A PROPFIND Depth-1 listing of the given resource names (with ETags).
+/// XML-escape for embedding into a text element.
+fn xml_escape(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+/// A `calendar-query` REPORT listing of the given resource names (ETag + full calendar-data).
 fn listing_response(names: &[&str]) -> ResponseTemplate {
     let mut body =
         String::from("<?xml version=\"1.0\" encoding=\"utf-8\"?><d:multistatus xmlns:d=\"DAV:\">");
@@ -124,8 +131,13 @@ fn listing_response(names: &[&str]) -> ResponseTemplate {
             body,
             "<d:response><d:href>/remote.php/dav/calendars/redmine-sync/team/{name}</d:href>"
         );
-        body.push_str(
-            "<d:propstat><d:prop><d:getetag>\"e1\"</d:getetag><d:getcontenttype>text/calendar</d:getcontenttype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>",
+        let data = xml_escape(&format!(
+            "BEGIN:VCALENDAR\r\nUID:{}@redmine-nextcloud-sync\r\nX-SYNC-OWNER:redmine-nextcloud-sync\r\nX-REDMINE-SOURCE-ID:{SOURCE}\r\nEND:VCALENDAR",
+            name.trim_end_matches(".ics")
+        ));
+        let _ = write!(
+            body,
+            "<d:propstat><d:prop><d:getetag>\"e1\"</d:getetag><d:getcontenttype>text/calendar</d:getcontenttype><c:calendar-data xmlns:c=\"urn:ietf:params:xml:ns:caldav\">{data}</c:calendar-data></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>",
         );
     }
     body.push_str("</d:multistatus>");
@@ -135,9 +147,22 @@ fn listing_response(names: &[&str]) -> ResponseTemplate {
 }
 
 async fn mount_listing(server: &MockServer, names: &[&str]) {
-    Mock::given(method("PROPFIND"))
+    Mock::given(method("REPORT"))
         .and(header("Depth", "1"))
         .respond_with(listing_response(names))
+        .mount(server)
+        .await;
+}
+
+/// Mounts a GET that returns the owned body of one resource (ownership check).
+async fn mount_owned_get(server: &MockServer, name: &str) {
+    Mock::given(method("GET"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_string(format!(
+                "BEGIN:VCALENDAR\r\nUID:{}@redmine-nextcloud-sync\r\nX-SYNC-OWNER:redmine-nextcloud-sync\r\nX-REDMINE-SOURCE-ID:{SOURCE}\r\nEND:VCALENDAR",
+                name.trim_end_matches(".ics")
+            )),
+        )
         .mount(server)
         .await;
 }
@@ -154,8 +179,19 @@ async fn created_object_is_idempotent_and_restored_when_missing() {
         let server = MockServer::start().await;
         mount_listing(&server, &[]).await;
         Mock::given(method("PUT"))
-            .respond_with(ResponseTemplate::new(201).insert_header("ETag", "\"created\""))
-            .expect(2) // task + summary
+            .and(body_string_contains(
+                "rm-alt-orchestra-issue-381@redmine-nextcloud-sync",
+            ))
+            .respond_with(ResponseTemplate::new(201).insert_header("ETag", "\"task-created\""))
+            .expect(1) // task
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(body_string_contains(
+                "rm-alt-orchestra-summary-17@redmine-nextcloud-sync",
+            ))
+            .respond_with(ResponseTemplate::new(201).insert_header("ETag", "\"summary-created\""))
+            .expect(1) // summary
             .mount(&server)
             .await;
 
@@ -171,7 +207,7 @@ async fn created_object_is_idempotent_and_restored_when_missing() {
         assert_eq!(outcome.deleted, 0);
     }
 
-    // --- Second run: calendar has both objects, content unchanged -> no-op. ---
+    // --- Second run: calendar has both objects -> the unconfirmed summary is re-adopted. ---
     {
         let server = MockServer::start().await;
         mount_listing(
@@ -182,12 +218,27 @@ async fn created_object_is_idempotent_and_restored_when_missing() {
             ],
         )
         .await;
+        // Neither object has a confirming SQLite row in this scenario (state
+        // loss), so each is re-adopted from the live calendar after ownership
+        // verification against the live payload.
+        mount_owned_get(&server, "rm-alt-orchestra-issue-381.ics").await;
+        mount_owned_get(&server, "rm-alt-orchestra-summary-17.ics").await;
+        // The re-adopted objects are written back with the desired payload.
+        Mock::given(method("PUT"))
+            .respond_with(ResponseTemplate::new(204).insert_header("ETag", "\"re-adopted\""))
+            .expect(2)
+            .mount(&server)
+            .await;
 
-        let outcome = run_sync_once(&params(issues).borrow(), &client(&server.uri()), &state)
-            .await
-            .expect("second sync must succeed");
+        let outcome = run_sync_once(
+            &params(issues.clone()).borrow(),
+            &client(&server.uri()),
+            &state,
+        )
+        .await
+        .expect("second sync must succeed");
         assert_eq!(outcome.created, 0, "no creates on second run");
-        assert_eq!(outcome.updated, 0, "no updates when content unchanged");
+        assert_eq!(outcome.updated, 2, "unconfirmed objects are re-adopted");
         assert_eq!(outcome.deleted, 0, "no deletes when content unchanged");
     }
 
@@ -196,9 +247,11 @@ async fn created_object_is_idempotent_and_restored_when_missing() {
     {
         let server = MockServer::start().await;
         mount_listing(&server, &["rm-alt-orchestra-summary-17.ics"]).await;
+        // The task is recreated; the summary (stored ETag no longer matches the
+        // live one) is re-adopted as an update.
         Mock::given(method("PUT"))
             .respond_with(ResponseTemplate::new(201).insert_header("ETag", "\"restored\""))
-            .expect(1)
+            .expect(2)
             .mount(&server)
             .await;
 
@@ -209,7 +262,10 @@ async fn created_object_is_idempotent_and_restored_when_missing() {
         )
         .await
         .expect("missing task must be restored");
-        assert_eq!(outcome.created, 1);
+        assert_eq!(outcome.created, 1, "the manually removed task is recreated");
+        // The summary's stored ETag (from the previous run) no longer matches
+        // the live one in the listing -> re-adopted as an update.
+        assert_eq!(outcome.updated, 1);
     }
 }
 
@@ -251,6 +307,8 @@ async fn closed_issue_is_deleted_and_state_row_removed() {
             ],
         )
         .await;
+        mount_owned_get(&server, "rm-alt-orchestra-issue-381.ics").await;
+        mount_owned_get(&server, "rm-alt-orchestra-summary-17.ics").await;
         Mock::given(method("DELETE"))
             .respond_with(ResponseTemplate::new(204))
             .expect(1) // the task event
@@ -270,6 +328,8 @@ async fn closed_issue_is_deleted_and_state_row_removed() {
             outcome.deleted, 1,
             "the closed issue's task event is deleted"
         );
+        // The free summary differs from the calendar stub -> re-adopted.
+        assert_eq!(outcome.updated, 1);
     }
 
     // The task row must be gone from SQLite.

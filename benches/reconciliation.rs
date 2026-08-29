@@ -86,6 +86,10 @@ fn run_reconciliation(count: usize) {
             href: event.name.clone(),
             etag: Some(EntityTag::parse("\"live\"").expect("valid tag")),
             content_type: None,
+            calendar_data: Some(format!(
+                "BEGIN:VCALENDAR\r\nUID:{}\r\nX-SYNC-OWNER:redmine-nextcloud-sync\r\nX-REDMINE-SOURCE-ID:{SOURCE}\r\nEND:VCALENDAR",
+                event.uid
+            )),
         })
         .collect();
     let state: Vec<ManagedObject> = desired

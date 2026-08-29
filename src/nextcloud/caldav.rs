@@ -2,7 +2,7 @@
 //!
 //! Implements the operations required by the reconciliation loop:
 //! - `check_calendar` — `PROPFIND` Depth 0 to verify existence, auth, and write access.
-//! - `list_resources` — `PROPFIND` Depth 1 to enumerate calendar objects with ETags.
+//! - `list_resources` — CalDAV `calendar-query` REPORT: href, ETag and full `calendar-data` of every object in one request.
 //! - `create_resource` — `PUT` with `If-None-Match: *`.
 //! - `update_resource` — `PUT` with `If-Match: "<etag>"`; one retry on 412.
 //! - `delete_resource` — `DELETE` with `If-Match: "<etag>"`; one retry on 412.
@@ -46,15 +46,16 @@ const PROPFIND_DEPTH_0: &str = r#"<?xml version="1.0" encoding="utf-8"?>
   </d:prop>
 </d:propfind>"#;
 
-/// The XML body for PROPFIND Depth 1 (resource listing).
-const PROPFIND_DEPTH_1: &str = r#"<?xml version="1.0" encoding="utf-8"?>
-<d:propfind xmlns:d="DAV:">
+/// The XML body for the CalDAV `calendar-query` REPORT: one request returns
+/// href, ETag and full `calendar-data` of every object in the calendar.
+const CALENDAR_QUERY_REPORT: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<c:calendar-query xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">
   <d:prop>
     <d:href/>
     <d:getetag/>
-    <d:getcontenttype/>
+    <c:calendar-data/>
   </d:prop>
-</d:propfind>"#;
+</c:calendar-query>"#;
 
 /// Minimal information about the calendar root from `PROPFIND` Depth 0.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -147,7 +148,7 @@ impl CalDavClient {
     /// Returns [`Error::NextcloudAuthentication`] on 401/403,
     /// [`Error::CalDavProtocol`] on unexpected responses.
     pub async fn check_calendar(&self) -> Result<CalendarInfo, Error> {
-        let xml = self.propfind(0).await?;
+        let xml = self.propfind().await?;
         let resources = parse_multistatus(&xml).map_err(Error::CalDavProtocol)?;
 
         let calendar = resources.into_iter().next().ok_or_else(|| {
@@ -159,17 +160,51 @@ impl CalDavClient {
         })
     }
 
-    /// Lists all objects in the calendar (PROPFIND Depth 1).
+    /// Lists all objects in the calendar with their full `calendar-data` bodies
+    /// using a single CalDAV `calendar-query` REPORT (replaces PROPFIND + N×GET).
     ///
-    /// The returned list includes the calendar root itself (href ends with `/`)
-    /// and every direct child. Callers should filter out the root.
+    /// The returned list includes the calendar root itself (href ends with `/`
+    /// and no `calendar-data`) and every direct child. Callers should filter
+    /// out the root.
     ///
     /// # Errors
     ///
     /// Returns [`Error::NextcloudAuthentication`] on 401/403,
     /// [`Error::CalDavProtocol`] on unexpected responses or XML parse errors.
+    ///
+    /// # Panics
+    ///
+    /// Only on the static `REPORT` method token, which is valid by construction.
     pub async fn list_resources(&self) -> Result<Vec<super::multistatus::Resource>, Error> {
-        let xml = self.propfind(1).await?;
+        let url = self.inner.calendar_url.clone();
+        let outcome = self
+            .send_with_retries(&url, || {
+                self.request(
+                    reqwest::Method::from_bytes(b"REPORT").expect("valid method"),
+                    url.clone(),
+                )
+                .header("Depth", "1")
+                .header("Content-Type", "application/xml; charset=utf-8")
+                .body(CALENDAR_QUERY_REPORT.to_owned())
+            })
+            .await?;
+
+        let xml = match outcome {
+            RequestOutcome::Success(response) => response.text().await.map_err(|source| {
+                Error::CalDavProtocol(format!("calendar-query read body failed: {source}"))
+            })?,
+            RequestOutcome::Conflict(status) => {
+                return Err(Error::CalDavConflict(format!(
+                    "calendar-query REPORT: status {}",
+                    status.as_u16()
+                )));
+            }
+            RequestOutcome::ProtocolError(body) => {
+                return Err(Error::CalDavProtocol(format!(
+                    "calendar-query REPORT: unexpected status ({body})"
+                )));
+            }
+        };
         parse_multistatus(&xml).map_err(Error::CalDavProtocol)
     }
 
@@ -308,10 +343,11 @@ impl CalDavClient {
         )))
     }
 
-    /// Checks whether a resource name belongs to this service instance.
+    /// Checks whether a resource name is the canonical managed name of this
+    /// service instance (strict parse; prefix-only matches are rejected).
     #[must_use]
     pub fn is_managed_name(&self, name: &str) -> bool {
-        name.starts_with(&self.inner.source_id_prefix)
+        crate::sync::ManagedResourceName::parse(&self.inner.source_id, name).is_ok()
     }
 
     /// Fetches the raw iCalendar body of a managed resource (for ownership
@@ -387,19 +423,14 @@ impl CalDavClient {
         }
     }
 
-    async fn propfind(&self, depth: u8) -> Result<String, Error> {
-        let body = if depth == 0 {
-            PROPFIND_DEPTH_0
-        } else {
-            PROPFIND_DEPTH_1
-        };
+    async fn propfind(&self) -> Result<String, Error> {
         let url = self.inner.calendar_url.clone();
         let outcome = self
             .send_with_retries(&url, || {
                 self.request(propfind_method(), url.clone())
-                    .header("Depth", depth.to_string())
+                    .header("Depth", "0")
                     .header("Content-Type", "application/xml; charset=utf-8")
-                    .body(body.to_owned())
+                    .body(PROPFIND_DEPTH_0.to_owned())
             })
             .await?;
 
@@ -408,11 +439,11 @@ impl CalDavClient {
                 Error::CalDavProtocol(format!("PROPFIND read body failed: {source}"))
             }),
             RequestOutcome::Conflict(status) => Err(Error::CalDavConflict(format!(
-                "PROPFIND depth {depth}: status {}",
+                "PROPFIND depth 0: status {}",
                 status.as_u16()
             ))),
             RequestOutcome::ProtocolError(body) => Err(Error::CalDavProtocol(format!(
-                "PROPFIND depth {depth}: unexpected status ({body})"
+                "PROPFIND depth 0: unexpected status ({body})"
             ))),
         }
     }
@@ -469,6 +500,7 @@ impl CalDavClient {
         let mut attempt = 1u32;
 
         loop {
+            tracing::debug!(%url, attempt, "caldav request");
             let result = build().send().await;
 
             match result {
@@ -515,7 +547,9 @@ impl CalDavClient {
     }
 
     fn resource_url(&self, name: &str) -> Result<Url, Error> {
-        if !self.is_managed_name(name) {
+        // Only canonical managed names may ever be written or deleted; a
+        // prefix-only match (e.g. `rm-{source}-issue-381-copy.ics`) is refused.
+        if crate::sync::ManagedResourceName::parse(&self.inner.source_id, name).is_err() {
             return Err(Error::CalDavConflict(format!(
                 "refusing to access unmanaged resource {name}"
             )));
