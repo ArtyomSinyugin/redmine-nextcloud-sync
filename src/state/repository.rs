@@ -58,6 +58,18 @@ pub enum StateError {
         path: std::path::PathBuf,
         source: std::io::Error,
     },
+    #[error("corrupt ETag for {object_kind}/{object_id}: {value:?}")]
+    CorruptEntityTag {
+        object_kind: String,
+        object_id: String,
+        value: String,
+    },
+    #[error("invalid sequence for {object_kind}/{object_id}: {value}")]
+    InvalidSequence {
+        object_kind: String,
+        object_id: String,
+        value: i64,
+    },
 }
 
 /// A handle to the SQLite state database.
@@ -106,17 +118,12 @@ impl StateRepository {
                 path: lock_path.clone(),
                 source,
             })?;
-        // On Rust >= 1.89 the inherent std `File::try_lock` shadows fs4's trait
-        // method, so reference its error type explicitly. The crate MSRV is
-        // 1.85; on that toolchain the call resolves to the fs4 trait method,
-        // whose error has the same shape.
-        #[allow(clippy::incompatible_msrv)]
-        match instance_lock.try_lock() {
+        match fs4::FileExt::try_lock(&instance_lock) {
             Ok(()) => {}
-            Err(std::fs::TryLockError::WouldBlock) => {
+            Err(fs4::TryLockError::WouldBlock) => {
                 return Err(StateError::Locked(path.to_path_buf()));
             }
-            Err(std::fs::TryLockError::Error(source)) => {
+            Err(fs4::TryLockError::Error(source)) => {
                 return Err(StateError::Lock {
                     path: lock_path,
                     source,
@@ -175,8 +182,11 @@ impl StateRepository {
             "SELECT source_id, object_kind, object_id, href, uid, etag, payload_hash, sequence
                  FROM managed_objects WHERE source_id = ?1",
         )?;
-        let rows = statement.query_map(params![source_id], row_to_managed_object)?;
-        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        let rows = statement.query_map(params![source_id], row_to_raw_managed_object)?;
+        rows.collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .map(ManagedObject::try_from)
+            .collect()
     }
 
     /// Inserts or updates a single managed object (upsert on the primary key).
@@ -324,24 +334,63 @@ impl StateRepository {
     }
 }
 
-fn row_to_managed_object(row: &rusqlite::Row<'_>) -> rusqlite::Result<ManagedObject> {
-    let raw_etag: Option<String> = row.get(5)?;
-    let etag = raw_etag
-        .as_deref()
-        .map(EntityTag::parse)
-        .transpose()
-        .ok() // Corrupt or empty stored tags are treated as absent.
-        .flatten();
-    Ok(ManagedObject {
+struct RawManagedObject {
+    source_id: String,
+    object_kind: String,
+    object_id: String,
+    href: String,
+    uid: String,
+    etag: Option<String>,
+    payload_hash: String,
+    sequence: i64,
+}
+
+fn row_to_raw_managed_object(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawManagedObject> {
+    Ok(RawManagedObject {
         source_id: row.get(0)?,
         object_kind: row.get(1)?,
         object_id: row.get(2)?,
         href: row.get(3)?,
         uid: row.get(4)?,
-        etag,
+        etag: row.get(5)?,
         payload_hash: row.get(6)?,
-        sequence: row.get::<_, i64>(7)?.try_into().unwrap_or(0),
+        sequence: row.get(7)?,
     })
+}
+
+impl TryFrom<RawManagedObject> for ManagedObject {
+    type Error = StateError;
+
+    fn try_from(raw: RawManagedObject) -> Result<Self, Self::Error> {
+        let etag = raw
+            .etag
+            .as_deref()
+            .map(EntityTag::parse)
+            .transpose()
+            .map_err(|_| StateError::CorruptEntityTag {
+                object_kind: raw.object_kind.clone(),
+                object_id: raw.object_id.clone(),
+                value: raw.etag.clone().unwrap_or_default(),
+            })?;
+        let sequence = raw
+            .sequence
+            .try_into()
+            .map_err(|_| StateError::InvalidSequence {
+                object_kind: raw.object_kind.clone(),
+                object_id: raw.object_id.clone(),
+                value: raw.sequence,
+            })?;
+        Ok(Self {
+            source_id: raw.source_id,
+            object_kind: raw.object_kind,
+            object_id: raw.object_id,
+            href: raw.href,
+            uid: raw.uid,
+            etag,
+            payload_hash: raw.payload_hash,
+            sequence,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -436,6 +485,36 @@ mod tests {
                 .iter()
                 .any(|o| o.object_id == "381" && o.payload_hash == "hash-a")
         );
+    }
+
+    #[test]
+    fn corrupt_etag_is_reported() {
+        let (_dir, repo) = repo();
+        repo.upsert_managed(&object("task", "381", "hash"))
+            .expect("seed");
+        repo.lock()
+            .expect("lock")
+            .execute("UPDATE managed_objects SET etag = ''", [])
+            .expect("corrupt row");
+        assert!(matches!(
+            repo.list_managed("alt-orchestra"),
+            Err(StateError::CorruptEntityTag { .. })
+        ));
+    }
+
+    #[test]
+    fn invalid_sequence_is_reported() {
+        let (_dir, repo) = repo();
+        repo.upsert_managed(&object("task", "381", "hash"))
+            .expect("seed");
+        repo.lock()
+            .expect("lock")
+            .execute("UPDATE managed_objects SET sequence = -1", [])
+            .expect("corrupt row");
+        assert!(matches!(
+            repo.list_managed("alt-orchestra"),
+            Err(StateError::InvalidSequence { value: -1, .. })
+        ));
     }
 
     #[test]
