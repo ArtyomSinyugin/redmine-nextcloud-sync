@@ -122,6 +122,12 @@ async fn list_resources_sends_calendar_query_report_and_returns_all_objects() {
             .as_deref()
             .is_some_and(|d| d.contains("BEGIN:VCALENDAR"))
     );
+    let requests = server.received_requests().await.expect("request log");
+    let body = std::str::from_utf8(&requests[0].body).expect("XML body");
+    assert!(body.contains("<c:filter>"));
+    assert!(body.contains("<c:comp-filter name=\"VCALENDAR\">"));
+    assert!(body.contains("<c:comp-filter name=\"VEVENT\"/>"));
+    assert!(!body.contains("<d:href/>"));
 }
 
 #[tokio::test]

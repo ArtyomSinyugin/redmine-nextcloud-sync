@@ -51,10 +51,14 @@ const PROPFIND_DEPTH_0: &str = r#"<?xml version="1.0" encoding="utf-8"?>
 const CALENDAR_QUERY_REPORT: &str = r#"<?xml version="1.0" encoding="utf-8"?>
 <c:calendar-query xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">
   <d:prop>
-    <d:href/>
     <d:getetag/>
     <c:calendar-data/>
   </d:prop>
+  <c:filter>
+    <c:comp-filter name="VCALENDAR">
+      <c:comp-filter name="VEVENT"/>
+    </c:comp-filter>
+  </c:filter>
 </c:calendar-query>"#;
 
 /// Minimal information about the calendar root from `PROPFIND` Depth 0.
