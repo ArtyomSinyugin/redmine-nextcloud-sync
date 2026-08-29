@@ -11,7 +11,7 @@ use crate::{
     calendar::ColorPalette,
     domain::{Issue, TeamMember, WorkloadSnapshot, calculate_workload},
     error::Error,
-    nextcloud::caldav::CalDavClient,
+    nextcloud::{caldav::CalDavClient, entity_tag::EntityTag},
     state::{ManagedObject, RunCounters, StateRepository},
 };
 
@@ -199,7 +199,9 @@ async fn apply_plan(
         deleted: 0,
         workload,
     };
-    let etags = index_etags(current);
+    // Every update/delete in the plan refers to a resource observed in the live
+    // listing; a missing ETag is an error, never a silent skip.
+    let etags = index_etags(current)?;
     let state_keys: std::collections::HashSet<(String, String)> = state_rows
         .iter()
         .map(|row| (row.object_kind.clone(), row.object_id.clone()))
@@ -220,34 +222,32 @@ async fn apply_plan(
         persist(state, params.source_id, &event, etag)?;
         outcome.created += 1;
     }
-    let mut updates = stream::iter(plan.updates.into_iter().filter_map(|event| {
-        etags
-            .get(event.name.as_str())
-            .cloned()
-            .map(|etag| (event, etag))
-    }))
-    .map(|(event, etag)| async move {
-        let result = caldav.update_resource(&event.name, &etag, &event.ics).await;
-        crate::telemetry::record_caldav("update", result.is_ok());
-        result.map(|new_etag| (event, new_etag))
-    })
-    .buffer_unordered(parallelism);
+    let mut updates = stream::iter(plan.updates)
+        .map(|event| {
+            let etag = live_etag(&etags, &event.name)?;
+            Ok::<_, Error>((event, etag))
+        })
+        .map(|item| async move {
+            let (event, etag) = item?;
+            let result = caldav.update_resource(&event.name, &etag, &event.ics).await;
+            crate::telemetry::record_caldav("update", result.is_ok());
+            result.map(|new_etag| (event, new_etag))
+        })
+        .buffer_unordered(parallelism);
     while let Some(result) = updates.next().await {
         let (event, etag) = result?;
         persist(state, params.source_id, &event, etag)?;
         outcome.updated += 1;
     }
-    let mut deletes = stream::iter(plan.deletes.into_iter().filter_map(|deletion| {
-            etags
-                .get(deletion.name.as_str())
-                .cloned()
-                .map(|etag| {
-                    let confirmed = state_keys
-                        .contains(&(deletion.kind.clone(), deletion.object_id.clone()));
-                    (deletion, etag, confirmed)
-                })
-        }))
-        .map(|(deletion, etag, confirmed)| async move {
+    let mut deletes = stream::iter(plan.deletes)
+        .map(|deletion| {
+            let etag = live_etag(&etags, &deletion.name)?;
+            let confirmed = state_keys
+                .contains(&(deletion.kind.clone(), deletion.object_id.clone()));
+            Ok::<_, Error>((deletion, etag, confirmed))
+        })
+        .map(|item| async move {
+            let (deletion, etag, confirmed) = item?;
             if !confirmed {
                 match caldav.get_resource(&deletion.name).await {
                     Ok(body) if caldav.is_owned_payload(&body) => {}
@@ -261,9 +261,7 @@ async fn apply_plan(
                     }
                 }
             }
-            let result = caldav
-                .delete_resource(&deletion.name, &etag)
-                .await;
+            let result = caldav.delete_resource(&deletion.name, &etag).await;
             crate::telemetry::record_caldav("delete", result.is_ok());
             result.map(|()| Some(deletion))
         })
@@ -282,30 +280,46 @@ async fn apply_plan(
 
 fn index_etags(
     resources: &[crate::nextcloud::multistatus::Resource],
-) -> std::collections::HashMap<String, String> {
-    resources
-        .iter()
-        .filter_map(|resource| {
-            resource.etag.as_ref().map(|etag| {
-                (
-                    resource
-                        .href
-                        .rsplit('/')
-                        .next()
-                        .unwrap_or(&resource.href)
-                        .to_owned(),
-                    etag.clone(),
-                )
-            })
+) -> Result<std::collections::HashMap<String, EntityTag>, Error> {
+    let mut etags = std::collections::HashMap::new();
+    for resource in resources {
+        let name = resource
+            .href
+            .rsplit('/')
+            .next()
+            .unwrap_or(&resource.href)
+            .to_owned();
+        match &resource.etag {
+            Some(etag) => {
+                etags.insert(name, etag.clone());
+            }
+            None => {
+                return Err(Error::MissingEntityTag { resource: name });
+            }
+        }
+    }
+    Ok(etags)
+}
+
+/// Looks up the live ETag of a planned object; an absent entry is an error,
+/// never a silent skip.
+fn live_etag(
+    etags: &std::collections::HashMap<String, EntityTag>,
+    name: &str,
+) -> Result<EntityTag, Error> {
+    etags
+        .get(name)
+        .cloned()
+        .ok_or_else(|| Error::MissingEntityTag {
+            resource: name.to_owned(),
         })
-        .collect()
 }
 
 fn persist(
     state: &StateRepository,
     source_id: &str,
     event: &DesiredEvent,
-    etag: String,
+    etag: EntityTag,
 ) -> Result<(), Error> {
     state.upsert_managed(&ManagedObject {
         source_id: source_id.to_owned(),

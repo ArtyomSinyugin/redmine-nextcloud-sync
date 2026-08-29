@@ -2,13 +2,15 @@
 
 use serde::Deserialize;
 
+use super::entity_tag::EntityTag;
+
 /// A single successful resource entry from a Multi-Status response.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Resource {
     /// Decoded `DAV:href` value.
     pub href: String,
     /// Raw ETag including surrounding quotes, if present.
-    pub etag: Option<String>,
+    pub etag: Option<EntityTag>,
     /// `DAV:getcontenttype` value, if present.
     pub content_type: Option<String>,
 }
@@ -60,9 +62,16 @@ pub fn parse_multistatus(xml: &str) -> Result<Vec<Resource>, String> {
                 .find(|propstat| is_success_status(&propstat.status))
                 .map(|propstat| propstat.prop)
                 .unwrap_or_default();
+            let etag = properties
+                .getetag
+                .as_deref()
+                .map(EntityTag::parse)
+                .transpose()
+                .ok() // Empty tags are invalid; treat as absent.
+                .flatten();
             Resource {
                 href: response.href,
-                etag: properties.getetag,
+                etag,
                 content_type: properties.getcontenttype,
             }
         })
@@ -95,9 +104,15 @@ mod tests {
         let resources = parse_multistatus(SAMPLE).expect("valid XML");
 
         assert_eq!(resources.len(), 2);
-        assert_eq!(resources[0].etag.as_deref(), Some("\"abc\""));
+        assert_eq!(
+            resources[0].etag.as_ref().map(super::EntityTag::as_str),
+            Some("\"abc\"")
+        );
         assert_eq!(resources[1].href, "/cal/team/a&b.ics");
-        assert_eq!(resources[1].etag.as_deref(), Some("\"def\""));
+        assert_eq!(
+            resources[1].etag.as_ref().map(super::EntityTag::as_str),
+            Some("\"def\"")
+        );
         assert_eq!(resources[1].content_type.as_deref(), Some("text/calendar"));
     }
 

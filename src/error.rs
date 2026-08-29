@@ -43,6 +43,8 @@ pub enum Error {
     },
     #[error("caldav protocol error: {0}")]
     CalDavProtocol(String),
+    #[error("server did not return an entity tag for {resource}: a missing ETag cannot be stored")]
+    MissingEntityTag { resource: String },
     #[error("caldav conflict: {0}")]
     CalDavConflict(String),
     #[error("generated calendar payload is invalid: {0}")]

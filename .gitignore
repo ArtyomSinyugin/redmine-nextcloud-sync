@@ -5,3 +5,5 @@ AGENTS.md
 *.sqlite3-shm
 *.sqlite3-wal
 
+review.md
+k8s.md

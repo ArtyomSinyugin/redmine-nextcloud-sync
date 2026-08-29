@@ -11,4 +11,7 @@
 #![allow(clippy::doc_markdown)]
 
 pub mod caldav;
+pub mod entity_tag;
 pub mod multistatus;
+
+pub use entity_tag::EntityTag;

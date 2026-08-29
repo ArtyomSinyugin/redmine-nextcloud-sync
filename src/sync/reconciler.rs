@@ -161,10 +161,17 @@ mod tests {
     };
 
     use super::*;
+    use crate::nextcloud::EntityTag;
     use crate::sync::reconciler::infer_object_id;
     use chrono::{NaiveDate, TimeZone, Utc};
 
     const SOURCE: &str = "alt-orchestra";
+
+    fn test_etag(raw: &str) -> Option<EntityTag> {
+        EntityTag::parse(&format!("\"{raw}\""))
+            .map(Some)
+            .expect("valid tag")
+    }
 
     fn colors() -> ColorPalette {
         ColorPalette {
@@ -238,7 +245,7 @@ mod tests {
             object_id: infer_object_id(name),
             href: format!("/remote.php/dav/calendars/x/team/{name}"),
             uid: format!("rm-{SOURCE}-{name}"),
-            etag: Some("\"e\"".into()),
+            etag: test_etag("e"),
             payload_hash: hash.into(),
             sequence: 1,
         }
@@ -278,7 +285,7 @@ mod tests {
             .iter()
             .map(|event| Resource {
                 href: event.name.clone(),
-                etag: Some("\"live\"".into()),
+                etag: test_etag("live"),
                 content_type: None,
             })
             .collect();
@@ -300,7 +307,7 @@ mod tests {
             .iter()
             .map(|event| Resource {
                 href: event.name.clone(),
-                etag: Some("\"live\"".into()),
+                etag: test_etag("live"),
                 content_type: None,
             })
             .collect();
@@ -330,7 +337,7 @@ mod tests {
         let desired = desired_for(381);
         let current = vec![Resource {
             href: "/remote.php/dav/calendars/x/team/rm-alt-orchestra-issue-381.ics".into(),
-            etag: Some("\"live\"".into()),
+            etag: test_etag("live"),
             content_type: None,
         }];
         let plan = reconcile(SOURCE, desired, &current, &[]).expect("plan");
@@ -344,7 +351,7 @@ mod tests {
         let desired = desired_for(381);
         let foreign = Resource {
             href: "/remote.php/dav/calendars/x/team/manual-meeting.ics".into(),
-            etag: Some("\"f\"".into()),
+            etag: test_etag("f"),
             content_type: None,
         };
         let plan = reconcile(SOURCE, desired, &[foreign], &[]).expect("plan");
@@ -356,7 +363,7 @@ mod tests {
         let desired = desired_for(381);
         let other = Resource {
             href: "/remote.php/dav/calendars/x/team/rm-other-source-issue-1.ics".into(),
-            etag: Some("\"o\"".into()),
+            etag: test_etag("o"),
             content_type: None,
         };
         let plan = reconcile(SOURCE, desired, &[other], &[]).expect("plan");

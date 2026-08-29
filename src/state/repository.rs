@@ -4,6 +4,8 @@ use std::{fs::OpenOptions, path::Path};
 
 use rusqlite::{Connection, OpenFlags, params};
 
+use crate::nextcloud::entity_tag::EntityTag;
+
 /// A calendar object the service owns, keyed by `(source_id, kind, id)`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ManagedObject {
@@ -14,7 +16,7 @@ pub struct ManagedObject {
     pub object_id: String,
     pub href: String,
     pub uid: String,
-    pub etag: Option<String>,
+    pub etag: Option<EntityTag>,
     /// SHA-256 hex digest of the normalized iCalendar payload.
     pub payload_hash: String,
     pub sequence: u32,
@@ -195,7 +197,7 @@ impl StateRepository {
                 object.object_id,
                 object.href,
                 object.uid,
-                object.etag,
+                object.etag.as_ref().map(EntityTag::as_str),
                 object.payload_hash,
                 i64::from(object.sequence),
             ],
@@ -283,13 +285,20 @@ impl StateRepository {
 }
 
 fn row_to_managed_object(row: &rusqlite::Row<'_>) -> rusqlite::Result<ManagedObject> {
+    let raw_etag: Option<String> = row.get(5)?;
+    let etag = raw_etag
+        .as_deref()
+        .map(EntityTag::parse)
+        .transpose()
+        .ok() // Corrupt or empty stored tags are treated as absent.
+        .flatten();
     Ok(ManagedObject {
         source_id: row.get(0)?,
         object_kind: row.get(1)?,
         object_id: row.get(2)?,
         href: row.get(3)?,
         uid: row.get(4)?,
-        etag: row.get(5)?,
+        etag,
         payload_hash: row.get(6)?,
         sequence: row.get::<_, i64>(7)?.try_into().unwrap_or(0),
     })
@@ -313,7 +322,7 @@ mod tests {
             object_id: id.to_owned(),
             href: format!("/cal/team/rm-alt-orchestra-{id}.ics"),
             uid: format!("rm-alt-orchestra-{kind}-{id}@redmine-nextcloud-sync"),
-            etag: Some("\"etag\"".to_owned()),
+            etag: Some(EntityTag::parse("\"etag\"").expect("valid tag")),
             payload_hash: hash.to_owned(),
             sequence: 1,
         }

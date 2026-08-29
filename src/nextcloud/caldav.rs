@@ -12,7 +12,7 @@
 
 use std::{sync::Arc, time::Duration};
 
-use reqwest::Client as HttpClient;
+use reqwest::{Client as HttpClient, Method, RequestBuilder};
 use secrecy::{ExposeSecret, SecretString};
 use url::Url;
 
@@ -22,7 +22,17 @@ use crate::{
     net::{is_retryable_status, load_ca_certs, sleep_before_retry},
 };
 
-use super::multistatus::{Resource, parse_multistatus};
+use super::{entity_tag::EntityTag, multistatus::parse_multistatus};
+
+/// The outcome of one classified DAV response after the shared retry policy.
+enum RequestOutcome {
+    /// Success (200/201/204, or 207 for PROPFIND).
+    Success(reqwest::Response),
+    /// A conflict status that must not be retried (409/412).
+    Conflict(reqwest::StatusCode),
+    /// Any other failure: the detail includes the last status and truncated body.
+    ProtocolError(String),
+}
 
 /// Maximum number of attempts per CalDAV request (initial try + retries).
 const MAX_ATTEMPTS: u32 = 4;
@@ -45,6 +55,13 @@ const PROPFIND_DEPTH_1: &str = r#"<?xml version="1.0" encoding="utf-8"?>
     <d:getcontenttype/>
   </d:prop>
 </d:propfind>"#;
+
+/// Minimal information about the calendar root from `PROPFIND` Depth 0.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CalendarInfo {
+    /// Decoded `DAV:href` of the calendar collection.
+    pub href: String,
+}
 
 /// A CalDAV client bound to a specific calendar URL.
 #[derive(Debug, Clone)]
@@ -129,7 +146,7 @@ impl CalDavClient {
     ///
     /// Returns [`Error::NextcloudAuthentication`] on 401/403,
     /// [`Error::CalDavProtocol`] on unexpected responses.
-    pub async fn check_calendar(&self) -> Result<Resource, Error> {
+    pub async fn check_calendar(&self) -> Result<CalendarInfo, Error> {
         let xml = self.propfind(0).await?;
         let resources = parse_multistatus(&xml).map_err(Error::CalDavProtocol)?;
 
@@ -137,7 +154,9 @@ impl CalDavClient {
             Error::CalDavProtocol("empty PROPFIND response for calendar root".to_owned())
         })?;
 
-        Ok(calendar)
+        Ok(CalendarInfo {
+            href: calendar.href,
+        })
     }
 
     /// Lists all objects in the calendar (PROPFIND Depth 1).
@@ -149,7 +168,7 @@ impl CalDavClient {
     ///
     /// Returns [`Error::NextcloudAuthentication`] on 401/403,
     /// [`Error::CalDavProtocol`] on unexpected responses or XML parse errors.
-    pub async fn list_resources(&self) -> Result<Vec<Resource>, Error> {
+    pub async fn list_resources(&self) -> Result<Vec<super::multistatus::Resource>, Error> {
         let xml = self.propfind(1).await?;
         parse_multistatus(&xml).map_err(Error::CalDavProtocol)
     }
@@ -160,60 +179,27 @@ impl CalDavClient {
     ///
     /// Returns [`Error::CalDavConflict`] on 409/412,
     /// [`Error::NextcloudAuthentication`] on 401/403.
-    pub async fn create_resource(&self, name: &str, payload: &str) -> Result<String, Error> {
+    pub async fn create_resource(&self, name: &str, payload: &str) -> Result<EntityTag, Error> {
         self.ensure_owned_payload(payload)?;
         let url = self.resource_url(name)?;
-        let mut attempt = 1u32;
+        let outcome = self
+            .send_with_retries(&url, || {
+                self.request(Method::PUT, url.clone())
+                    .header("Content-Type", "text/calendar; charset=utf-8")
+                    .header("If-None-Match", "*")
+                    .body(payload.to_owned())
+            })
+            .await?;
 
-        loop {
-            let result = self
-                .authenticated(self.inner.http.put(url.clone()))
-                .header("Content-Type", "text/calendar; charset=utf-8")
-                .header("If-None-Match", "*")
-                .body(payload.to_owned())
-                .send()
-                .await;
-
-            match result {
-                Ok(response) => {
-                    let status = response.status();
-                    if matches!(status.as_u16(), 201 | 204) {
-                        let etag = response
-                            .headers()
-                            .get(reqwest::header::ETAG)
-                            .and_then(|v| v.to_str().ok())
-                            .map(str::to_owned);
-                        return Ok(etag.unwrap_or_default());
-                    }
-                    if let Some(error) = Self::auth_error(&url, status) {
-                        return Err(error);
-                    }
-                    if is_retryable_status(status) && attempt < MAX_ATTEMPTS {
-                        tracing::warn!(%url, %status, attempt, "caldav returned a retryable status");
-                        sleep_before_retry(attempt, response.headers()).await;
-                        attempt += 1;
-                        continue;
-                    }
-                    let body = response.text().await.unwrap_or_default();
-                    return Err(Error::CalDavProtocol(format!(
-                        "create {name}: unexpected status {} ({})",
-                        status.as_u16(),
-                        crate::error::truncate_error_body(&body)
-                    )));
-                }
-                Err(source) => {
-                    if (source.is_connect() || source.is_timeout()) && attempt < MAX_ATTEMPTS {
-                        tracing::warn!(%url, %source, attempt, "caldav request failed, retrying");
-                        sleep_before_retry(attempt, &reqwest::header::HeaderMap::new()).await;
-                        attempt += 1;
-                        continue;
-                    }
-                    return Err(Error::CalDavRequest {
-                        url: url.to_string(),
-                        source,
-                    });
-                }
-            }
+        match outcome {
+            RequestOutcome::Success(response) => self.etag_from_response(name, response).await,
+            RequestOutcome::Conflict(status) => Err(Error::CalDavConflict(format!(
+                "create {name}: status {}",
+                status.as_u16()
+            ))),
+            RequestOutcome::ProtocolError(body) => Err(Error::CalDavProtocol(format!(
+                "create {name}: unexpected status ({body})"
+            ))),
         }
     }
 
@@ -223,74 +209,55 @@ impl CalDavClient {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::CalDavConflict`] on 409,
-    /// [`Error::NextcloudAuthentication`] on 401/403.
+    /// Returns [`Error::CalDavConflict`] on 409/412,
+    /// [`Error::NextcloudAuthentication`] on 401/403,
+    /// [`Error::MissingEntityTag`] when the server never returns an ETag.
     pub async fn update_resource(
         &self,
         name: &str,
-        etag: &str,
+        etag: &EntityTag,
         payload: &str,
-    ) -> Result<String, Error> {
+    ) -> Result<EntityTag, Error> {
         self.ensure_owned_payload(payload)?;
         let url = self.resource_url(name)?;
-        let mut current_etag = etag.to_owned();
-        let payload_body = payload.to_owned();
+        let mut current_etag = etag.clone();
         let mut retried = false;
 
         for _ in 0..2 {
-            match self
-                .send_with_retries(|| {
-                    let url = url.clone();
-                    let etag = current_etag.clone();
-                    let inner = Arc::clone(&self.inner);
-                    let body = payload_body.clone();
-                    Box::pin(async move {
-                        inner
-                            .http
-                            .put(url)
-                            .header("Content-Type", "text/calendar; charset=utf-8")
-                            .header("If-Match", &etag)
-                            .body(body)
-                            .send()
-                            .await
-                    })
+            let outcome = self
+                .send_with_retries(&url, || {
+                    self.request(Method::PUT, url.clone())
+                        .header("Content-Type", "text/calendar; charset=utf-8")
+                        .header("If-Match", current_etag.as_str())
+                        .body(payload.to_owned())
                 })
-                .await
-            {
-                Ok(response) => {
-                    let status = response.status();
-                    if matches!(status.as_u16(), 200 | 204) {
-                        let new_etag = response
-                            .headers()
-                            .get(reqwest::header::ETAG)
-                            .and_then(|v| v.to_str().ok())
-                            .map(str::to_owned);
-                        return Ok(new_etag.unwrap_or_default());
-                    }
-                    if status.as_u16() == 412 {
-                        if !retried {
-                            tracing::info!(%url, "ETag conflict, re-fetching and retrying once");
-                            retried = true;
-                            current_etag = self.fetch_etag(name).await?;
-                            continue;
-                        }
-                        return Err(Error::CalDavConflict(format!(
-                            "update {name}: ETag conflict persists after one retry"
-                        )));
-                    }
-                    let body = response.text().await.unwrap_or_default();
-                    return Err(Error::CalDavProtocol(format!(
-                        "update {name}: unexpected status {} ({})",
-                        status.as_u16(),
-                        crate::error::truncate_error_body(&body)
+                .await?;
+
+            match outcome {
+                RequestOutcome::Success(response) => {
+                    return self.etag_from_response(name, response).await;
+                }
+                RequestOutcome::Conflict(status) if status.as_u16() == 412 && !retried => {
+                    tracing::info!(%url, "ETag conflict, re-fetching and retrying once");
+                    retried = true;
+                    current_etag = self.fetch_etag(name).await?;
+                }
+                RequestOutcome::Conflict(status) => {
+                    return Err(Error::CalDavConflict(format!(
+                        "update {name}: status {}",
+                        status.as_u16()
                     )));
                 }
-                Err(error) => return Err(error),
+                RequestOutcome::ProtocolError(body) => {
+                    return Err(Error::CalDavProtocol(format!(
+                        "update {name}: unexpected status ({body})"
+                    )));
+                }
             }
         }
 
         Err(Error::CalDavConflict(format!(
-            "update {name}: retry budget exhausted"
+            "update {name}: ETag conflict persists after one retry"
         )))
     }
 
@@ -300,59 +267,44 @@ impl CalDavClient {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::CalDavConflict`] on 409,
+    /// Returns [`Error::CalDavConflict`] on 409/412,
     /// [`Error::NextcloudAuthentication`] on 401/403.
-    pub async fn delete_resource(&self, name: &str, etag: &str) -> Result<(), Error> {
+    pub async fn delete_resource(&self, name: &str, etag: &EntityTag) -> Result<(), Error> {
         let url = self.resource_url(name)?;
-        let mut current_etag = etag.to_owned();
+        let mut current_etag = etag.clone();
         let mut retried = false;
 
         for _ in 0..2 {
-            match self
-                .send_with_retries(|| {
-                    let url = url.clone();
-                    let etag = current_etag.clone();
-                    let inner = Arc::clone(&self.inner);
-                    Box::pin(async move {
-                        inner
-                            .http
-                            .delete(url)
-                            .header("If-Match", &etag)
-                            .send()
-                            .await
-                    })
+            let outcome = self
+                .send_with_retries(&url, || {
+                    self.request(Method::DELETE, url.clone())
+                        .header("If-Match", current_etag.as_str())
                 })
-                .await
-            {
-                Ok(response) => {
-                    let status = response.status();
-                    if matches!(status.as_u16(), 200 | 204) {
-                        return Ok(());
-                    }
-                    if status.as_u16() == 412 {
-                        if !retried {
-                            tracing::info!(%url, "ETag conflict on delete, re-fetching and retrying once");
-                            retried = true;
-                            current_etag = self.fetch_etag(name).await?;
-                            continue;
-                        }
-                        return Err(Error::CalDavConflict(format!(
-                            "delete {name}: ETag conflict persists after one retry"
-                        )));
-                    }
-                    let body = response.text().await.unwrap_or_default();
-                    return Err(Error::CalDavProtocol(format!(
-                        "delete {name}: unexpected status {} ({})",
-                        status.as_u16(),
-                        crate::error::truncate_error_body(&body)
+                .await?;
+
+            match outcome {
+                RequestOutcome::Success(_) => return Ok(()),
+                RequestOutcome::Conflict(status) if status.as_u16() == 412 && !retried => {
+                    tracing::info!(%url, "ETag conflict on delete, re-fetching and retrying once");
+                    retried = true;
+                    current_etag = self.fetch_etag(name).await?;
+                }
+                RequestOutcome::Conflict(status) => {
+                    return Err(Error::CalDavConflict(format!(
+                        "delete {name}: status {}",
+                        status.as_u16()
                     )));
                 }
-                Err(error) => return Err(error),
+                RequestOutcome::ProtocolError(body) => {
+                    return Err(Error::CalDavProtocol(format!(
+                        "delete {name}: unexpected status ({body})"
+                    )));
+                }
             }
         }
 
         Err(Error::CalDavConflict(format!(
-            "delete {name}: retry budget exhausted"
+            "delete {name}: ETag conflict persists after one retry"
         )))
     }
 
@@ -371,32 +323,22 @@ impl CalDavClient {
     /// [`Error::CalDavRequest`] on transport failure.
     pub async fn get_resource(&self, name: &str) -> Result<String, Error> {
         let url = self.resource_url(name)?;
-        let result = self
-            .authenticated(self.inner.http.get(url.clone()))
-            .header("Accept", "text/calendar")
-            .send()
-            .await;
+        let outcome = self
+            .send_with_retries(&url, || {
+                self.request(Method::GET, url.clone())
+                    .header("Accept", "text/calendar")
+            })
+            .await?;
 
-        match result {
-            Ok(response) => {
-                let status = response.status();
-                if let Some(error) = Self::auth_error(&url, status) {
-                    return Err(error);
-                }
-                if !status.is_success() {
-                    let body = response.text().await.unwrap_or_default();
-                    return Err(Error::CalDavProtocol(format!(
-                        "get {name}: unexpected status {} ({})",
-                        status.as_u16(),
-                        crate::error::truncate_error_body(&body)
-                    )));
-                }
-                Ok(response.text().await.unwrap_or_default())
-            }
-            Err(source) => Err(Error::CalDavRequest {
-                url: url.to_string(),
-                source,
-            }),
+        match outcome {
+            RequestOutcome::Success(response) => Ok(response.text().await.unwrap_or_default()),
+            RequestOutcome::Conflict(status) => Err(Error::CalDavConflict(format!(
+                "get {name}: status {}",
+                status.as_u16()
+            ))),
+            RequestOutcome::ProtocolError(body) => Err(Error::CalDavProtocol(format!(
+                "get {name}: unexpected status ({body})"
+            ))),
         }
     }
 
@@ -413,39 +355,35 @@ impl CalDavClient {
     }
 
     /// Fetches the current ETag of a resource via PROPFIND Depth 0 on the object.
-    async fn fetch_etag(&self, name: &str) -> Result<String, Error> {
+    async fn fetch_etag(&self, name: &str) -> Result<EntityTag, Error> {
         let url = self.resource_url(name)?;
-        let result = self
-            .authenticated(self.inner.http.request(propfind_method(), url.clone()))
-            .header("Depth", "0")
-            .header("Content-Type", "application/xml; charset=utf-8")
-            .body(PROPFIND_DEPTH_0.to_owned())
-            .send()
-            .await;
+        let outcome = self
+            .send_with_retries(&url, || {
+                self.request(propfind_method(), url.clone())
+                    .header("Depth", "0")
+                    .header("Content-Type", "application/xml; charset=utf-8")
+                    .body(PROPFIND_DEPTH_0.to_owned())
+            })
+            .await?;
 
-        match result {
-            Ok(response) => {
-                let status = response.status();
-                if !status.is_success() && status.as_u16() != 207 {
-                    return Err(Error::CalDavProtocol(format!(
-                        "fetch_etag {name}: unexpected status {}",
-                        status.as_u16()
-                    )));
-                }
+        match outcome {
+            RequestOutcome::Success(response) => {
                 let xml = response.text().await.unwrap_or_default();
                 let resources = parse_multistatus(&xml).map_err(Error::CalDavProtocol)?;
-                resources
-                    .into_iter()
-                    .next()
-                    .and_then(|r| r.etag)
-                    .ok_or_else(|| {
-                        Error::CalDavProtocol(format!("fetch_etag {name}: no ETag in response"))
-                    })
+                match resources.into_iter().next().and_then(|r| r.etag) {
+                    Some(etag) => Ok(etag),
+                    None => Err(Error::MissingEntityTag {
+                        resource: name.to_owned(),
+                    }),
+                }
             }
-            Err(source) => Err(Error::CalDavRequest {
-                url: url.to_string(),
-                source,
-            }),
+            RequestOutcome::Conflict(status) => Err(Error::CalDavConflict(format!(
+                "fetch_etag {name}: status {}",
+                status.as_u16()
+            ))),
+            RequestOutcome::ProtocolError(body) => Err(Error::CalDavProtocol(format!(
+                "fetch_etag {name}: unexpected status ({body})"
+            ))),
         }
     }
 
@@ -455,108 +393,110 @@ impl CalDavClient {
         } else {
             PROPFIND_DEPTH_1
         };
-        let mut attempt = 1u32;
+        let url = self.inner.calendar_url.clone();
+        let outcome = self
+            .send_with_retries(&url, || {
+                self.request(propfind_method(), url.clone())
+                    .header("Depth", depth.to_string())
+                    .header("Content-Type", "application/xml; charset=utf-8")
+                    .body(body.to_owned())
+            })
+            .await?;
 
-        loop {
-            let result = self
-                .authenticated(
-                    self.inner
-                        .http
-                        .request(propfind_method(), self.inner.calendar_url.clone()),
-                )
-                .header("Depth", depth.to_string())
-                .header("Content-Type", "application/xml; charset=utf-8")
-                .body(body.to_owned())
-                .send()
-                .await;
+        match outcome {
+            RequestOutcome::Success(response) => response.text().await.map_err(|source| {
+                Error::CalDavProtocol(format!("PROPFIND read body failed: {source}"))
+            }),
+            RequestOutcome::Conflict(status) => Err(Error::CalDavConflict(format!(
+                "PROPFIND depth {depth}: status {}",
+                status.as_u16()
+            ))),
+            RequestOutcome::ProtocolError(body) => Err(Error::CalDavProtocol(format!(
+                "PROPFIND depth {depth}: unexpected status ({body})"
+            ))),
+        }
+    }
 
-            match result {
-                Ok(response) => {
-                    let status = response.status();
-                    if matches!(status.as_u16(), 200 | 207) {
-                        return response.text().await.map_err(|source| {
-                            Error::CalDavProtocol(format!("PROPFIND read body failed: {source}"))
-                        });
-                    }
-                    if let Some(error) = Self::auth_error(&self.inner.calendar_url, status) {
-                        return Err(error);
-                    }
-                    if is_retryable_status(status) && attempt < MAX_ATTEMPTS {
-                        tracing::warn!(url = %self.inner.calendar_url, %status, attempt, "caldav returned a retryable status");
-                        sleep_before_retry(attempt, response.headers()).await;
-                        attempt += 1;
-                        continue;
-                    }
-                    let body_text = response.text().await.unwrap_or_default();
-                    return Err(Error::CalDavProtocol(format!(
-                        "PROPFIND depth {depth}: unexpected status {} ({})",
-                        status.as_u16(),
-                        crate::error::truncate_error_body(&body_text)
-                    )));
-                }
-                Err(source) => {
-                    if (source.is_connect() || source.is_timeout()) && attempt < MAX_ATTEMPTS {
-                        tracing::warn!(url = %self.inner.calendar_url, %source, attempt, "caldav request failed, retrying");
-                        sleep_before_retry(attempt, &reqwest::header::HeaderMap::new()).await;
-                        attempt += 1;
-                        continue;
-                    }
-                    return Err(Error::CalDavRequest {
-                        url: self.inner.calendar_url.to_string(),
-                        source,
-                    });
-                }
+    /// Extracts the ETag from a successful write response. When the server
+    /// omits the header, one extra `PROPFIND` Depth 0 fetches it; if it is still
+    /// missing the operation fails with [`Error::MissingEntityTag`] instead of
+    /// storing an empty value.
+    async fn etag_from_response(
+        &self,
+        name: &str,
+        response: reqwest::Response,
+    ) -> Result<EntityTag, Error> {
+        let raw = response
+            .headers()
+            .get(reqwest::header::ETAG)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+
+        match raw.as_deref().map(EntityTag::parse).transpose() {
+            Ok(Some(etag)) => Ok(etag),
+            Ok(None) => {
+                tracing::warn!(
+                    name,
+                    "server returned no ETag header; re-fetching via PROPFIND"
+                );
+                self.fetch_etag(name).await
             }
+            Err(_) => Err(Error::MissingEntityTag {
+                resource: name.to_owned(),
+            }),
         }
     }
 
-    /// Maps a 401/403 response to an authentication error; `None` otherwise.
-    fn auth_error(url: &Url, status: reqwest::StatusCode) -> Option<Error> {
-        if matches!(status.as_u16(), 401 | 403) {
-            tracing::warn!(%url, %status, "nextcloud authentication failed");
-            Some(Error::NextcloudAuthentication)
-        } else {
-            None
-        }
-    }
-
-    fn authenticated(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-        request.basic_auth(
+    /// The single constructor for every DAV request: all traffic is authenticated
+    /// with Basic Auth, and no other code path may build requests from `inner.http`.
+    fn request(&self, method: Method, url: Url) -> RequestBuilder {
+        self.inner.http.request(method, url).basic_auth(
             &self.inner.username,
             Some(self.inner.app_password.expose_secret()),
         )
     }
 
-    /// Sends a request with the shared transport retry policy (connect/timeout
-    /// errors, 429 and 5xx with backoff and `Retry-After`), mapping 401/403 to
-    /// [`Error::NextcloudAuthentication`].
+    /// Sends `build()` with the shared transport retry policy: connect/timeout
+    /// errors and 429/5xx responses are retried (with backoff and
+    /// `Retry-After`) up to [`MAX_ATTEMPTS`]; 401/403 map to
+    /// [`Error::NextcloudAuthentication`]; 409/412 become
+    /// [`RequestOutcome::Conflict`]; other statuses become protocol errors.
     async fn send_with_retries(
         &self,
-        build: impl Fn() -> std::pin::Pin<
-            Box<
-                dyn std::future::Future<Output = reqwest::Result<reqwest::Response>>
-                    + Send
-                    + 'static,
-            >,
-        >,
-    ) -> Result<reqwest::Response, Error> {
-        let url = self.inner.calendar_url.clone();
+        url: &Url,
+        build: impl Fn() -> RequestBuilder + Copy,
+    ) -> Result<RequestOutcome, Error> {
         let mut attempt = 1u32;
 
         loop {
-            match build().await {
+            let result = build().send().await;
+
+            match result {
                 Ok(response) => {
                     let status = response.status();
-                    if let Some(error) = Self::auth_error(&url, status) {
-                        return Err(error);
+                    if matches!(status.as_u16(), 200 | 201 | 204 | 207) {
+                        return Ok(RequestOutcome::Success(response));
                     }
+                    if matches!(status.as_u16(), 401 | 403) {
+                        tracing::warn!(%url, %status, "nextcloud authentication failed");
+                        return Err(Error::NextcloudAuthentication);
+                    }
+                    if matches!(status.as_u16(), 409 | 412) {
+                        return Ok(RequestOutcome::Conflict(status));
+                    }
+                    let body = response.text().await.unwrap_or_default();
+                    let detail = format!(
+                        "status {} ({})",
+                        status.as_u16(),
+                        crate::error::truncate_error_body(&body)
+                    );
                     if is_retryable_status(status) && attempt < MAX_ATTEMPTS {
                         tracing::warn!(%url, %status, attempt, "caldav returned a retryable status");
-                        sleep_before_retry(attempt, response.headers()).await;
+                        sleep_before_retry(attempt, &reqwest::header::HeaderMap::new()).await;
                         attempt += 1;
                         continue;
                     }
-                    return Ok(response);
+                    return Ok(RequestOutcome::ProtocolError(detail));
                 }
                 Err(source) => {
                     if (source.is_connect() || source.is_timeout()) && attempt < MAX_ATTEMPTS {

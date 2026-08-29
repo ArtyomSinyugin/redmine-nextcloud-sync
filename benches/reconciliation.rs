@@ -5,7 +5,7 @@ use divan::black_box;
 use redmine_nextcloud_sync::{
     calendar::ColorPalette,
     domain::{Issue, Reference, TeamMember},
-    nextcloud::multistatus::Resource,
+    nextcloud::{EntityTag, multistatus::Resource},
     state::ManagedObject,
     sync::{PlanInput, plan_desired_events, reconcile},
 };
@@ -84,7 +84,7 @@ fn run_reconciliation(count: usize) {
         .iter()
         .map(|event| Resource {
             href: event.name.clone(),
-            etag: Some("\"live\"".to_owned()),
+            etag: Some(EntityTag::parse("\"live\"").expect("valid tag")),
             content_type: None,
         })
         .collect();
@@ -96,7 +96,7 @@ fn run_reconciliation(count: usize) {
             object_id: event.object_id.clone(),
             href: format!("/cal/team/{}", event.name),
             uid: event.uid.clone(),
-            etag: Some("\"live\"".to_owned()),
+            etag: Some(EntityTag::parse("\"live\"").expect("valid tag")),
             payload_hash: event.payload_hash.clone(),
             sequence: 1,
         })

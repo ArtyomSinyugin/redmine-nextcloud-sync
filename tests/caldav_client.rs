@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use redmine_nextcloud_sync::config::{NextcloudConfig, ServiceConfig};
-use redmine_nextcloud_sync::nextcloud::caldav::CalDavClient;
+use redmine_nextcloud_sync::nextcloud::{EntityTag, caldav::CalDavClient};
 use url::Url;
 use wiremock::matchers::{header, method, path_regex};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -47,6 +47,13 @@ fn client(server_url: &str) -> CalDavClient {
         None,
     )
     .expect("client must build")
+}
+
+/// Every DAV request the client sends must carry Basic Auth credentials.
+const AUTH: &str = "Basic cmVkbWluZS1zeW5jOnRlc3QtcGFzc3dvcmQ=";
+
+fn etag(raw: &str) -> EntityTag {
+    EntityTag::parse(raw).expect("valid tag in test")
 }
 
 fn propfind_depth_0_response() -> ResponseTemplate {
@@ -116,6 +123,7 @@ async fn check_calendar_sends_propfind_depth_0() {
     Mock::given(method("PROPFIND"))
         .and(path_regex("/remote.php/dav/calendars/redmine-sync/team/.*"))
         .and(header("Depth", "0"))
+        .and(header("Authorization", AUTH))
         .respond_with(propfind_depth_0_response())
         .expect(1)
         .mount(&server)
@@ -123,7 +131,7 @@ async fn check_calendar_sends_propfind_depth_0() {
 
     let client = client(&server.uri());
     let resource = client.check_calendar().await.expect("check must succeed");
-    assert_eq!(resource.etag.as_deref(), Some("\"cal-etag\""));
+    assert!(resource.href.ends_with("team/"));
 }
 
 #[tokio::test]
@@ -133,6 +141,7 @@ async fn list_resources_sends_propfind_depth_1_and_returns_all_objects() {
     Mock::given(method("PROPFIND"))
         .and(path_regex("/remote.php/dav/calendars/redmine-sync/team/.*"))
         .and(header("Depth", "1"))
+        .and(header("Authorization", AUTH))
         .respond_with(propfind_depth_1_response())
         .expect(1)
         .mount(&server)
@@ -162,6 +171,7 @@ async fn create_resource_sends_put_with_if_none_match() {
         .and(path_regex(
             "/remote.php/dav/calendars/redmine-sync/team/rm-alt-orchestra-issue-381.ics",
         ))
+        .and(header("Authorization", AUTH))
         .respond_with(ResponseTemplate::new(201).insert_header("ETag", "\"new-etag\""))
         .expect(1)
         .mount(&server)
@@ -172,7 +182,7 @@ async fn create_resource_sends_put_with_if_none_match() {
         .create_resource("rm-alt-orchestra-issue-381.ics", OWNED_PAYLOAD)
         .await
         .expect("create must succeed");
-    assert_eq!(etag, "\"new-etag\"");
+    assert_eq!(etag.as_str(), "\"new-etag\"");
 }
 
 #[tokio::test]
@@ -183,6 +193,7 @@ async fn update_resource_sends_put_with_if_match() {
         .and(path_regex(
             "/remote.php/dav/calendars/redmine-sync/team/rm-alt-orchestra-issue-381.ics",
         ))
+        .and(header("Authorization", AUTH))
         .respond_with(ResponseTemplate::new(204).insert_header("ETag", "\"updated-etag\""))
         .expect(1)
         .mount(&server)
@@ -192,12 +203,12 @@ async fn update_resource_sends_put_with_if_match() {
     let etag = client
         .update_resource(
             "rm-alt-orchestra-issue-381.ics",
-            "\"old-etag\"",
+            &etag("\"old-etag\""),
             OWNED_PAYLOAD,
         )
         .await
         .expect("update must succeed");
-    assert_eq!(etag, "\"updated-etag\"");
+    assert_eq!(etag.as_str(), "\"updated-etag\"");
 }
 
 #[tokio::test]
@@ -208,6 +219,7 @@ async fn delete_resource_sends_delete_with_if_match() {
         .and(path_regex(
             "/remote.php/dav/calendars/redmine-sync/team/rm-alt-orchestra-issue-381.ics",
         ))
+        .and(header("Authorization", AUTH))
         .respond_with(ResponseTemplate::new(204))
         .expect(1)
         .mount(&server)
@@ -215,7 +227,7 @@ async fn delete_resource_sends_delete_with_if_match() {
 
     let client = client(&server.uri());
     client
-        .delete_resource("rm-alt-orchestra-issue-381.ics", "\"old-etag\"")
+        .delete_resource("rm-alt-orchestra-issue-381.ics", &etag("\"old-etag\""))
         .await
         .expect("delete must succeed");
 }
@@ -277,7 +289,7 @@ async fn refuses_unmanaged_name_and_unowned_payload_without_network_access() {
     let client = client("http://127.0.0.1:1");
 
     let unmanaged = client
-        .delete_resource("manual-meeting.ics", "\"etag\"")
+        .delete_resource("manual-meeting.ics", &etag("\"etag\""))
         .await;
     assert!(matches!(
         unmanaged,
@@ -303,15 +315,17 @@ async fn etag_conflict_returns_error_after_retry() {
         .and(path_regex(
             "/remote.php/dav/calendars/redmine-sync/team/rm-alt-orchestra-issue-381.ics",
         ))
+        .and(header("Authorization", AUTH))
         .respond_with(ResponseTemplate::new(412))
         .mount(&server)
         .await;
 
-    // ETag re-fetch during retry returns a valid PROPFIND.
+    // ETag re-fetch during retry returns a valid PROPFIND (also authenticated).
     Mock::given(method("PROPFIND"))
         .and(path_regex(
             "/remote.php/dav/calendars/redmine-sync/team/rm-alt-orchestra-issue-381.ics",
         ))
+        .and(header("Authorization", AUTH))
         .respond_with(propfind_depth_0_response())
         .mount(&server)
         .await;
@@ -320,7 +334,7 @@ async fn etag_conflict_returns_error_after_retry() {
     let result = client
         .update_resource(
             "rm-alt-orchestra-issue-381.ics",
-            "\"stale-etag\"",
+            &etag("\"stale-etag\""),
             OWNED_PAYLOAD,
         )
         .await;
@@ -340,15 +354,18 @@ async fn update_resource_retries_on_server_error() {
     let server = MockServer::start().await;
     let path = "/remote.php/dav/calendars/redmine-sync/team/rm-alt-orchestra-issue-381.ics";
 
-    // First PUT returns 503, the retry succeeds with a fresh ETag.
+    // First PUT returns 503, the retry succeeds with a fresh ETag. Both must be
+    // authenticated.
     Mock::given(method("PUT"))
         .and(path_regex(path))
+        .and(header("Authorization", AUTH))
         .respond_with(ResponseTemplate::new(503))
         .up_to_n_times(1)
         .mount(&server)
         .await;
     Mock::given(method("PUT"))
         .and(path_regex(path))
+        .and(header("Authorization", AUTH))
         .respond_with(ResponseTemplate::new(204).insert_header("ETag", "\"new-etag\""))
         .mount(&server)
         .await;
@@ -357,13 +374,13 @@ async fn update_resource_retries_on_server_error() {
     let etag = client
         .update_resource(
             "rm-alt-orchestra-issue-381.ics",
-            "\"old-etag\"",
+            &etag("\"old-etag\""),
             OWNED_PAYLOAD,
         )
         .await
         .expect("update should succeed after one 503 retry");
 
-    assert_eq!(etag, "\"new-etag\"");
+    assert_eq!(etag.as_str(), "\"new-etag\"");
 }
 
 #[tokio::test]
@@ -371,22 +388,200 @@ async fn delete_resource_retries_on_server_error() {
     let server = MockServer::start().await;
     let path = "/remote.php/dav/calendars/redmine-sync/team/rm-alt-orchestra-issue-381.ics";
 
-    // First DELETE returns 502, the retry succeeds.
+    // First DELETE returns 502, the retry succeeds. Both must be authenticated.
     Mock::given(method("DELETE"))
         .and(path_regex(path))
+        .and(header("Authorization", AUTH))
         .respond_with(ResponseTemplate::new(502))
         .up_to_n_times(1)
         .mount(&server)
         .await;
     Mock::given(method("DELETE"))
         .and(path_regex(path))
+        .and(header("Authorization", AUTH))
         .respond_with(ResponseTemplate::new(204))
         .mount(&server)
         .await;
 
     let client = client(&server.uri());
     client
-        .delete_resource("rm-alt-orchestra-issue-381.ics", "\"etag\"")
+        .delete_resource("rm-alt-orchestra-issue-381.ics", &etag("\"etag\""))
         .await
         .expect("delete should succeed after one 502 retry");
+}
+
+#[tokio::test]
+async fn create_without_etag_header_falls_back_to_propfind() {
+    let server = MockServer::start().await;
+    let path = "/remote.php/dav/calendars/redmine-sync/team/rm-alt-orchestra-issue-381.ics";
+
+    // 201 without an ETag header.
+    Mock::given(method("PUT"))
+        .and(path_regex(path))
+        .and(header("Authorization", AUTH))
+        .respond_with(ResponseTemplate::new(201))
+        .expect(1)
+        .mount(&server)
+        .await;
+    // The fallback PROPFIND returns the ETag.
+    Mock::given(method("PROPFIND"))
+        .and(path_regex(path))
+        .and(header("Authorization", AUTH))
+        .respond_with(propfind_depth_0_response())
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let client = client(&server.uri());
+    let etag = client
+        .create_resource("rm-alt-orchestra-issue-381.ics", OWNED_PAYLOAD)
+        .await
+        .expect("create must succeed via PROPFIND fallback");
+    assert_eq!(etag.as_str(), "\"cal-etag\"");
+}
+
+#[tokio::test]
+async fn create_without_any_etag_is_an_explicit_error() {
+    let server = MockServer::start().await;
+    let path = "/remote.php/dav/calendars/redmine-sync/team/rm-alt-orchestra-issue-381.ics";
+
+    // 201 without an ETag header...
+    Mock::given(method("PUT"))
+        .and(path_regex(path))
+        .and(header("Authorization", AUTH))
+        .respond_with(ResponseTemplate::new(201))
+        .expect(1)
+        .mount(&server)
+        .await;
+    // ...and the fallback PROPFIND also has no ETag.
+    Mock::given(method("PROPFIND"))
+        .and(path_regex(path))
+        .respond_with(ResponseTemplate::new(207).set_body_string(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+<d:multistatus xmlns:d="DAV:">
+  <d:response>
+    <d:href>/remote.php/dav/calendars/redmine-sync/team/rm-alt-orchestra-issue-381.ics</d:href>
+    <d:propstat><d:prop></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat>
+  </d:response>
+</d:multistatus>"#,
+        ))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let client = client(&server.uri());
+    let result = client
+        .create_resource("rm-alt-orchestra-issue-381.ics", OWNED_PAYLOAD)
+        .await;
+    assert!(
+        matches!(
+            result,
+            Err(redmine_nextcloud_sync::error::Error::MissingEntityTag { .. })
+        ),
+        "expected MissingEntityTag, got {result:?}"
+    );
+}
+
+#[tokio::test]
+async fn weak_etag_is_preserved_verbatim() {
+    let server = MockServer::start().await;
+    let path = "/remote.php/dav/calendars/redmine-sync/team/rm-alt-orchestra-issue-381.ics";
+
+    Mock::given(method("PUT"))
+        .and(path_regex(path))
+        .and(header("Authorization", AUTH))
+        .respond_with(ResponseTemplate::new(204).insert_header("ETag", "W/\"weak-etag\""))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let client = client(&server.uri());
+    let etag = client
+        .update_resource(
+            "rm-alt-orchestra-issue-381.ics",
+            &etag("W/\"weak-old\""),
+            OWNED_PAYLOAD,
+        )
+        .await
+        .expect("update must succeed");
+    assert_eq!(etag.as_str(), "W/\"weak-etag\"");
+}
+
+#[tokio::test]
+async fn update_conflict_retries_with_fresh_etag_and_auth() {
+    let server = MockServer::start().await;
+    let path = "/remote.php/dav/calendars/redmine-sync/team/rm-alt-orchestra-issue-381.ics";
+
+    // First PUT: 412 (stale ETag).
+    Mock::given(method("PUT"))
+        .and(path_regex(path))
+        .and(header("Authorization", AUTH))
+        .respond_with(ResponseTemplate::new(412))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    // PROPFIND during recovery returns the fresh ETag.
+    Mock::given(method("PROPFIND"))
+        .and(path_regex(path))
+        .and(header("Authorization", AUTH))
+        .respond_with(propfind_depth_0_response())
+        .expect(1)
+        .mount(&server)
+        .await;
+    // Second PUT with the fresh ETag succeeds.
+    Mock::given(method("PUT"))
+        .and(path_regex(path))
+        .and(header("Authorization", AUTH))
+        .respond_with(ResponseTemplate::new(204).insert_header("ETag", "\"fresh\""))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let client = client(&server.uri());
+    let etag = client
+        .update_resource(
+            "rm-alt-orchestra-issue-381.ics",
+            &etag("\"stale\""),
+            OWNED_PAYLOAD,
+        )
+        .await
+        .expect("update must succeed after 412 recovery");
+    assert_eq!(etag.as_str(), "\"fresh\"");
+}
+
+#[tokio::test]
+async fn conflict_statuses_map_to_caldav_conflict() {
+    let path = "/remote.php/dav/calendars/redmine-sync/team/rm-alt-orchestra-issue-381.ics";
+
+    for status in [409, 412] {
+        let server = MockServer::start().await;
+        // PUT fails with the conflict status; the 412 recovery PROPFIND also
+        // conflicts, so no other request may succeed.
+        Mock::given(method("PUT"))
+            .and(path_regex(path))
+            .respond_with(ResponseTemplate::new(status))
+            .mount(&server)
+            .await;
+        Mock::given(method("PROPFIND"))
+            .and(path_regex(path))
+            .respond_with(ResponseTemplate::new(409))
+            .mount(&server)
+            .await;
+
+        let client = client(&server.uri());
+        let result = client
+            .update_resource(
+                "rm-alt-orchestra-issue-381.ics",
+                &etag("\"e\""),
+                OWNED_PAYLOAD,
+            )
+            .await;
+        assert!(
+            matches!(
+                result,
+                Err(redmine_nextcloud_sync::error::Error::CalDavConflict(_))
+            ),
+            "status {status}: expected CalDavConflict, got {result:?}"
+        );
+    }
 }
