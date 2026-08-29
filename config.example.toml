@@ -1,0 +1,41 @@
+[service]
+source_id = "alt-orchestra"
+timezone = "Europe/Moscow"
+poll_interval_seconds = 120
+request_timeout_seconds = 20
+max_parallel_requests = 4
+state_path = "/var/lib/redmine-nextcloud-sync/state.sqlite3"
+listen_address = "127.0.0.1:9187"
+dry_run = false
+development_allow_http = false
+# ca_file = "/etc/pki/ca-trust/source/anchors/company-ca.pem"
+
+[redmine]
+base_url = "https://redmine.example.test"
+api_key_env = "REDMINE_API_KEY"
+project_ids = [12]
+in_progress_status_ids = [3]
+page_size = 100
+
+[nextcloud]
+calendar_url = "https://cloud.example.test/remote.php/dav/calendars/redmine-sync/redmine-team-workload/"
+username = "redmine-sync"
+app_password_env = "NEXTCLOUD_APP_PASSWORD"
+
+[colors]
+free = "#607D8B"
+low = "#43A047"
+normal = "#F9A825"
+high = "#E53935"
+overdue = "#000000"
+
+[[team.members]]
+redmine_user_id = 17
+display_name = "Иван Иванов"
+enabled = true
+
+[[team.members]]
+redmine_user_id = 24
+display_name = "Анна Петрова"
+enabled = true
+

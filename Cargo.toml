@@ -1,0 +1,27 @@
+[package]
+name = "redmine-nextcloud-sync"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "One-way Redmine workload synchronization to a Nextcloud calendar"
+license = "MIT"
+
+[dependencies]
+chrono = { version = "0.4.45", features = ["serde"] }
+chrono-tz = { version = "0.10.4", features = ["serde"] }
+clap = { version = "4.6.0", features = ["derive"] }
+serde = { version = "1.0.229", features = ["derive"] }
+thiserror = "2.0.20"
+toml = "1.1.3"
+url = { version = "2.5.8", features = ["serde"] }
+
+[dev-dependencies]
+tempfile = "3.23.0"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = "deny"
+pedantic = "deny"
+
