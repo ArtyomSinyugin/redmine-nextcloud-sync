@@ -1,15 +1,24 @@
+{{- if .Values.service.enabled }}
 apiVersion: v1
 kind: Service
 metadata:
   name: {{ include "rncs.fullname" . }}
   labels:
     {{- include "rncs.labels" . | nindent 4 }}
+  {{- with .Values.service.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
 spec:
   type: {{ .Values.service.type }}
+  # Keep endpoints visible while readiness fails so Prometheus keeps scraping
+  # /metrics and operators can see the failing target.
+  publishNotReadyAddresses: true
   ports:
-    - port: {{ .Values.service.port }}
+    - port: {{ .Values.http.port }}
       targetPort: http
       protocol: TCP
       name: http
   selector:
     {{- include "rncs.selectorLabels" . | nindent 4 }}
+{{- end }}

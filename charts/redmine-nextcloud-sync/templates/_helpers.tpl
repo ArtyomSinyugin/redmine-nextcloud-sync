@@ -20,6 +20,8 @@ helm.sh/chart: {{ include "rncs.chart" . }}
 {{ include "rncs.selectorLabels" . }}
 app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
 app.kubernetes.io/managed-by: {{ .Release.Service }}
+app.kubernetes.io/component: synchronizer
+app.kubernetes.io/part-of: redmine-nextcloud-sync
 {{- end }}
 
 {{- define "rncs.chart" -}}
@@ -37,4 +39,24 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- else }}
 {{- default "default" .Values.serviceAccount.name }}
 {{- end }}
+{{- end }}
+
+{{- define "rncs.image" -}}
+{{- if .Values.image.digest -}}
+{{ printf "%s@%s" .Values.image.repository .Values.image.digest }}
+{{- else -}}
+{{ printf "%s:%s" .Values.image.repository (default .Chart.AppVersion .Values.image.tag) }}
+{{- end -}}
+{{- end }}
+
+{{- define "rncs.stateClaimName" -}}
+{{- if .Values.persistence.existingClaim -}}
+{{ .Values.persistence.existingClaim }}
+{{- else -}}
+{{ include "rncs.fullname" . }}-state
+{{- end -}}
+{{- end }}
+
+{{- define "rncs.tomlString" -}}
+{{ toJson . }}
 {{- end }}

@@ -1,46 +1,43 @@
 # Default values for redmine-nextcloud-sync.
-
-replicaCount: 1
-# The service must run as a single writer of its SQLite state; keep this at 1.
+#
+# This chart intentionally runs exactly one application replica: the service
+# is a single writer of its SQLite state (SQLite + file lock). There is no
+# `replicaCount` on purpose; scaling beyond one writer requires an external
+# state store plus leader election, which the application does not support.
 
 image:
   # Images must come exclusively from registry.altlinux.org.
   repository: registry.altlinux.org/alt/redmine-nextcloud-sync
-  tag: "0.1.0"
+  # Empty tag falls back to Chart.appVersion; a digest pins immutable content.
+  tag: ""
+  digest: ""
   pullPolicy: IfNotPresent
+  pullSecrets: []
 
-imagePullSecrets: []
 nameOverride: ""
 fullnameOverride: ""
 
-serviceAccount:
-  create: true
-  annotations: {}
-  name: ""
+# Optional pod annotation used as a neutral rollout trigger (e.g. after
+# rotating the credentials Secret, which env-based pods do not pick up live).
+rolloutToken: ""
 
-# Service configuration (rendered into /etc/redmine-nextcloud-sync/config.toml).
 config:
   sourceId: alt-orchestra
   timezone: Europe/Moscow
   pollIntervalSeconds: 120
   requestTimeoutSeconds: 20
   maxParallelRequests: 4
-  listenAddress: "0.0.0.0:9187"
-  dryRun: false
+  # Allows http:// URLs for Redmine/Nextcloud. Never enable in production.
   developmentAllowHttp: false
 
 redmine:
   baseUrl: ""            # e.g. https://redmine.example.test (no trailing slash)
-  apiKeySecretName: redmine-nextcloud-sync-secrets
-  apiKeySecretKey: REDMINE_API_KEY
   projectIds: []         # empty = all projects visible to the integration user
   inProgressStatusIds: [3]
 
 nextcloud:
   calendarUrl: ""        # exact CalDAV URL, e.g. https://cloud.example.test/remote.php/dav/calendars/redmine-sync/team/
   username: redmine-sync
-  appPasswordSecretName: redmine-nextcloud-sync-secrets
-  appPasswordSecretKey: NEXTCLOUD_APP_PASSWORD
 
 # Team members; redmine_user_id is the stable key, display_name is cosmetic.
 teamMembers: []
@@ -55,56 +52,110 @@ colors:
   high: "#E53935"
   overdue: "#000000"
 
-# Secrets are expected in a pre-created Secret (see docs/operations.md).
-existingSecret: ""       # if set, used instead of the per-field secret names
+# Credentials live in a pre-created Secret (the chart never creates one).
+secrets:
+  existingSecret: ""     # required at install time; e.g. redmine-nextcloud-sync
+  redmineApiKeyKey: REDMINE_API_KEY
+  nextcloudAppPasswordKey: NEXTCLOUD_APP_PASSWORD
 
-stateStorage:
+# Corporate CA mounted read-only for service.ca_file (mutually exclusive
+# sources: configMapName XOR secretName).
+tls:
+  ca:
+    configMapName: ""
+    secretName: ""
+    key: ca.crt
+
+persistence:
   enabled: true
+  existingClaim: ""      # set to use a pre-created PVC instead of the chart one
   size: 1Gi
-  storageClassName: ""
+  storageClass: ""
   accessModes:
     - ReadWriteOnce
+  annotations: {}
 
-service:
-  type: ClusterIP
+# Single source of truth for the HTTP port; the config is rendered as
+# listen_address = "0.0.0.0:<port>" and probes/Service use the same value.
+http:
   port: 9187
 
-# Loopback-only by default; expose only inside a trusted network.
-metrics:
+service:
   enabled: true
-  serviceMonitor:
-    enabled: false       # requires the Prometheus Operator CRD
-    interval: 30s
-    namespace: ""
-    labels: {}
+  type: ClusterIP
+  annotations: {}
+  # Keep endpoints (and Prometheus scraping) visible while readiness fails.
+  publishNotReadyAddresses: true
 
-livenessProbe:
-  httpGet:
-    path: /health/live
-    port: http
-readinessProbe:
-  httpGet:
-    path: /health/ready
-    port: http
-
-resources:
-  requests:
-    cpu: 50m
-    memory: 64Mi
-  limits:
-    memory: 256Mi
-
-securityContext:
-  runAsNonRoot: true
-  runAsUser: 976
-  fsGroup: 976
+serviceAccount:
+  create: false
+  name: ""               # defaults to "default" when not created
+  annotations: {}
+  automountServiceAccountToken: false
 
 podSecurityContext:
   runAsNonRoot: true
+  runAsUser: 65532
+  runAsGroup: 65532
+  fsGroup: 65532
+  fsGroupChangePolicy: OnRootMismatch
   seccompProfile:
     type: RuntimeDefault
 
+containerSecurityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  privileged: false
+  capabilities:
+    drop:
+      - ALL
+
+startupProbe:
+  enabled: true
+  periodSeconds: 2
+  timeoutSeconds: 1
+  failureThreshold: 30
+
+livenessProbe:
+  enabled: true
+  periodSeconds: 15
+  timeoutSeconds: 2
+  failureThreshold: 3
+
+readinessProbe:
+  enabled: true
+  periodSeconds: 10
+  timeoutSeconds: 2
+  failureThreshold: 3
+
+resources:
+  requests:
+    cpu: 25m
+    memory: 32Mi
+  limits:
+    memory: 256Mi
+
+metrics:
+  serviceMonitor:
+    enabled: false       # requires the Prometheus Operator CRD
+    interval: 30s
+    scrapeTimeout: 10s
+    namespace: ""
+    labels: {}
+
+networkPolicy:
+  enabled: false
+  # Pass-through policy rules; Kubernetes NetworkPolicy cannot express FQDN
+  # egress, so do not rely on this to restrict Redmine/Nextcloud by URL.
+  ingress: []
+  egress: []
+
+# Must exceed the typical request timeout (default 20 s); the daemon has an
+# internal 120 s shutdown cap. No preStop sleep is needed.
+terminationGracePeriodSeconds: 60
+
+podAnnotations: {}
+podLabels: {}
 nodeSelector: {}
 tolerations: []
 affinity: {}
-podAnnotations: {}

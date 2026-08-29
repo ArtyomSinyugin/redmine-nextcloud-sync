@@ -5,8 +5,11 @@ metadata:
   labels:
     {{- include "rncs.labels" . | nindent 4 }}
 spec:
-  # Single writer of the SQLite state; do not scale beyond 1.
-  replicas: {{ .Values.replicaCount }}
+  # Single writer of the SQLite state; this is intentionally hardcoded and
+  # not a value. Recreate avoids two writers sharing one PVC during rollout.
+  replicas: 1
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       {{- include "rncs.selectorLabels" . | nindent 6 }}
@@ -14,69 +17,107 @@ spec:
     metadata:
       annotations:
         checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        rncs.io/rollout-token: {{ .Values.rolloutToken | quote }}
         {{- with .Values.podAnnotations }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
       labels:
         {{- include "rncs.selectorLabels" . | nindent 8 }}
     spec:
-      {{- with .Values.imagePullSecrets }}
+      {{- with .Values.image.pullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       serviceAccountName: {{ include "rncs.serviceAccountName" . }}
+      automountServiceAccountToken: {{ .Values.serviceAccount.automountServiceAccountToken }}
       securityContext:
         {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
       containers:
         - name: redmine-nextcloud-sync
-          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          image: {{ include "rncs.image" . | quote }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           securityContext:
-            {{- toYaml .Values.securityContext | nindent 12 }}
+            {{- toYaml .Values.containerSecurityContext | nindent 12 }}
           args:
-            - run
+            # --config is a global CLI argument and must precede the command.
             - --config
             - /etc/redmine-nextcloud-sync/config.toml
+            - run
           env:
             - name: REDMINE_API_KEY
               valueFrom:
                 secretKeyRef:
-                  name: {{ .Values.existingSecret | default .Values.redmine.apiKeySecretName }}
-                  key: {{ .Values.redmine.apiKeySecretKey }}
+                  name: {{ .Values.secrets.existingSecret }}
+                  key: {{ .Values.secrets.redmineApiKeyKey }}
             - name: NEXTCLOUD_APP_PASSWORD
               valueFrom:
                 secretKeyRef:
-                  name: {{ .Values.existingSecret | default .Values.nextcloud.appPasswordSecretName }}
-                  key: {{ .Values.nextcloud.appPasswordSecretKey }}
+                  name: {{ .Values.secrets.existingSecret }}
+                  key: {{ .Values.secrets.nextcloudAppPasswordKey }}
             - name: RUST_LOG
               value: "info"
           ports:
             - name: http
-              containerPort: 9187
+              containerPort: {{ .Values.http.port }}
               protocol: TCP
+          {{- if .Values.startupProbe.enabled }}
+          startupProbe:
+            httpGet:
+              path: /health/live
+              port: http
+            periodSeconds: {{ .Values.startupProbe.periodSeconds }}
+            timeoutSeconds: {{ .Values.startupProbe.timeoutSeconds }}
+            failureThreshold: {{ .Values.startupProbe.failureThreshold }}
+          {{- end }}
+          {{- if .Values.livenessProbe.enabled }}
           livenessProbe:
-            {{- toYaml .Values.livenessProbe | nindent 12 }}
+            httpGet:
+              path: /health/live
+              port: http
+            periodSeconds: {{ .Values.livenessProbe.periodSeconds }}
+            timeoutSeconds: {{ .Values.livenessProbe.timeoutSeconds }}
+            failureThreshold: {{ .Values.livenessProbe.failureThreshold }}
+          {{- end }}
+          {{- if .Values.readinessProbe.enabled }}
           readinessProbe:
-            {{- toYaml .Values.readinessProbe | nindent 12 }}
+            httpGet:
+              path: /health/ready
+              port: http
+            periodSeconds: {{ .Values.readinessProbe.periodSeconds }}
+            timeoutSeconds: {{ .Values.readinessProbe.timeoutSeconds }}
+            failureThreshold: {{ .Values.readinessProbe.failureThreshold }}
+          {{- end }}
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
           volumeMounts:
             - name: config
               mountPath: /etc/redmine-nextcloud-sync
               readOnly: true
+            {{- if or .Values.tls.ca.configMapName .Values.tls.ca.secretName }}
+            - name: custom-ca
+              mountPath: /etc/redmine-nextcloud-sync/ca
+              readOnly: true
+            {{- end }}
             - name: state
               mountPath: /var/lib/redmine-nextcloud-sync
       volumes:
         - name: config
           configMap:
             name: {{ include "rncs.fullname" . }}-config
-        - name: state
-          {{- if .Values.stateStorage.enabled }}
-          persistentVolumeClaim:
-            claimName: {{ include "rncs.fullname" . }}-state
+        {{- if or .Values.tls.ca.configMapName .Values.tls.ca.secretName }}
+        - name: custom-ca
+          {{- if .Values.tls.ca.configMapName }}
+          configMap:
+            name: {{ .Values.tls.ca.configMapName }}
           {{- else }}
-          emptyDir: {}
+          secret:
+            secretName: {{ .Values.tls.ca.secretName }}
           {{- end }}
+        {{- end }}
+        - name: state
+          persistentVolumeClaim:
+            claimName: {{ include "rncs.stateClaimName" . }}
       {{- with .Values.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}

@@ -1,0 +1,11 @@
+# Minimal render scenario: everything required, nothing optional.
+redmine:
+  baseUrl: "https://redmine.example.test"
+nextcloud:
+  calendarUrl: "https://cloud.example.test/remote.php/dav/calendars/redmine-sync/team/"
+secrets:
+  existingSecret: redmine-nextcloud-sync
+teamMembers:
+  - redmineUserId: 17
+    displayName: "Иван Иванов"
+    enabled: true

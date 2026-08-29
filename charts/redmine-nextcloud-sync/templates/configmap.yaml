@@ -5,40 +5,44 @@ metadata:
   labels:
     {{- include "rncs.labels" . | nindent 4 }}
 data:
+  # All string values go through rncs.tomlString (a JSON string literal, which
+  # is a valid TOML basic string) so quotes, backslashes and newlines cannot
+  # break the file. Secrets never appear here.
   config.toml: |
     [service]
-    source_id = "{{ .Values.config.sourceId }}"
-    timezone = "{{ .Values.config.timezone }}"
+    source_id = {{ include "rncs.tomlString" .Values.config.sourceId }}
+    timezone = {{ include "rncs.tomlString" .Values.config.timezone }}
     poll_interval_seconds = {{ .Values.config.pollIntervalSeconds }}
     request_timeout_seconds = {{ .Values.config.requestTimeoutSeconds }}
     max_parallel_requests = {{ .Values.config.maxParallelRequests }}
     state_path = "/var/lib/redmine-nextcloud-sync/state.sqlite3"
-    listen_address = "{{ .Values.config.listenAddress }}"
-    dry_run = {{ .Values.config.dryRun }}
-    development_allow_http = {{ .Values.config.developmentAllowHttp | default false }}
+    listen_address = "0.0.0.0:{{ .Values.http.port }}"
+    development_allow_http = {{ .Values.config.developmentAllowHttp }}
+    {{- if or .Values.tls.ca.configMapName .Values.tls.ca.secretName }}
+    ca_file = "/etc/redmine-nextcloud-sync/ca/{{ .Values.tls.ca.key }}"
+    {{- end }}
 
     [redmine]
-    base_url = "{{ .Values.redmine.baseUrl }}"
+    base_url = {{ include "rncs.tomlString" .Values.redmine.baseUrl }}
     api_key_env = "REDMINE_API_KEY"
-    project_ids = [{{ range $i, $id := .Values.redmine.projectIds }}{{ if $i }}, {{ end }}{{ $id }}{{ end }}]
-    in_progress_status_ids = [{{ range $i, $id := .Values.redmine.inProgressStatusIds }}{{ if $i }}, {{ end }}{{ $id }}{{ end }}]
-    page_size = 100
+    project_ids = {{ toJson .Values.redmine.projectIds }}
+    in_progress_status_ids = {{ toJson .Values.redmine.inProgressStatusIds }}
 
     [nextcloud]
-    calendar_url = "{{ .Values.nextcloud.calendarUrl }}"
-    username = "{{ .Values.nextcloud.username }}"
+    calendar_url = {{ include "rncs.tomlString" .Values.nextcloud.calendarUrl }}
+    username = {{ include "rncs.tomlString" .Values.nextcloud.username }}
     app_password_env = "NEXTCLOUD_APP_PASSWORD"
 
     [colors]
-    free = "{{ .Values.colors.free }}"
-    low = "{{ .Values.colors.low }}"
-    normal = "{{ .Values.colors.normal }}"
-    high = "{{ .Values.colors.high }}"
-    overdue = "{{ .Values.colors.overdue }}"
+    free = {{ include "rncs.tomlString" .Values.colors.free }}
+    low = {{ include "rncs.tomlString" .Values.colors.low }}
+    normal = {{ include "rncs.tomlString" .Values.colors.normal }}
+    high = {{ include "rncs.tomlString" .Values.colors.high }}
+    overdue = {{ include "rncs.tomlString" .Values.colors.overdue }}
     {{- range .Values.teamMembers }}
 
     [[team.members]]
     redmine_user_id = {{ .redmineUserId }}
-    display_name = "{{ .displayName }}"
-    enabled = {{ .enabled | default true }}
+    display_name = {{ include "rncs.tomlString" .displayName }}
+    enabled = {{ .enabled }}
     {{- end }}
