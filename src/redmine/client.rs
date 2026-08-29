@@ -1,5 +1,7 @@
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
+use tokio::sync::Semaphore;
+
 use futures_util::{StreamExt, stream};
 use reqwest::Client as HttpClient;
 use secrecy::{ExposeSecret, SecretString};
@@ -99,14 +101,23 @@ impl Client {
                     .map(move |status_id| (*project_id, *status_id))
             })
             .collect();
-        let query_results =
-            stream::iter(queries)
-                .map(|(project_id, status_id)| async move {
+        // Bounded concurrency over the independent (project, status) queries;
+        // a failure in any query aborts the whole snapshot (fail-fast).
+        let semaphore = Arc::new(Semaphore::new(self.inner.max_parallel_requests));
+        let query_results = stream::iter(queries)
+            .map(|(project_id, status_id)| {
+                let semaphore = Arc::clone(&semaphore);
+                async move {
+                    let _permit = semaphore
+                        .acquire_owned()
+                        .await
+                        .expect("semaphore not closed");
                     self.fetch_query(project_id, status_id).await
-                })
-                .buffer_unordered(self.inner.max_parallel_requests)
-                .collect::<Vec<_>>()
-                .await;
+                }
+            })
+            .buffer_unordered(self.inner.max_parallel_requests)
+            .collect::<Vec<_>>()
+            .await;
 
         let mut collected: HashMap<u64, IssueDto> = HashMap::new();
         for result in query_results {
@@ -165,6 +176,7 @@ impl Client {
                 query.append_pair("project_id", &project_id.to_string());
             }
             query.append_pair("status_id", &status_id.to_string());
+            query.append_pair("sort", "id:asc");
             query.append_pair("limit", &self.inner.config.page_size.to_string());
             query.append_pair("offset", &offset.to_string());
         }
@@ -298,6 +310,16 @@ mod tests {
         }
     }
 
+    fn config_multi(base_url: &str) -> RedmineConfig {
+        RedmineConfig {
+            base_url: Url::parse(base_url).expect("valid url"),
+            api_key_env: "REDMINE_API_KEY".to_owned(),
+            project_ids: vec![12, 13],
+            in_progress_status_ids: vec![3, 5],
+            page_size: 100,
+        }
+    }
+
     fn client(base_url: &str) -> Client {
         let rt_config = config(base_url);
         Client::new(
@@ -338,6 +360,7 @@ mod tests {
             .and(query_param("project_id", "12"))
             .and(query_param("status_id", "3"))
             .and(query_param("limit", "100"))
+            .and(query_param("sort", "id:asc"))
             .and(query_param("offset", "0"))
             .and(header("X-Redmine-API-Key", "test-key"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
@@ -371,6 +394,7 @@ mod tests {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/issues.json"))
+            .and(query_param("sort", "id:asc"))
             .and(query_param("offset", "0"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "issues": [issue_json(1)],
@@ -383,6 +407,7 @@ mod tests {
             .await;
         Mock::given(method("GET"))
             .and(path("/issues.json"))
+            .and(query_param("sort", "id:asc"))
             .and(query_param("offset", "1"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "issues": [issue_json(2)],
@@ -452,12 +477,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn bounded_concurrency_across_queries() {
+        // Two projects x two statuses = 4 independent queries; the client must
+        // run them with a concurrency limit and merge the results.
+        let server = MockServer::start().await;
+        for (project_id, status_id, issue_id) in [
+            (12u64, 3u64, 101u64),
+            (12, 5, 102),
+            (13, 3, 103),
+            (13, 5, 104),
+        ] {
+            Mock::given(method("GET"))
+                .and(path("/issues.json"))
+                .and(query_param("project_id", project_id.to_string()))
+                .and(query_param("status_id", status_id.to_string()))
+                .and(query_param("sort", "id:asc"))
+                .and(query_param("limit", "100"))
+                .and(query_param("offset", "0"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "issues": [issue_json(issue_id)],
+                    "total_count": 1,
+                    "offset": 0,
+                    "limit": 100
+                })))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+
+        let cfg = config_multi(&server.uri());
+        let client = Client::new(&cfg, "test-key".to_owned(), Duration::from_secs(5), 2, None)
+            .expect("client");
+        let issues = client
+            .fetch_active_issues()
+            .await
+            .expect("snapshot must succeed");
+        assert_eq!(issues.len(), 4);
+    }
+
+    #[tokio::test]
     async fn empty_project_list_queries_all_visible_projects() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/issues.json"))
             .and(query_param("status_id", "3"))
             .and(query_param("limit", "100"))
+            .and(query_param("sort", "id:asc"))
             .and(query_param("offset", "0"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "issues": [issue_json(1)],
@@ -554,6 +619,7 @@ mod tests {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/issues.json"))
+            .and(query_param("sort", "id:asc"))
             .and(query_param("offset", "0"))
             .and(query_param("status_id", "3"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
@@ -567,6 +633,7 @@ mod tests {
             .await;
         Mock::given(method("GET"))
             .and(path("/issues.json"))
+            .and(query_param("sort", "id:asc"))
             .and(query_param("offset", "0"))
             .and(query_param("status_id", "9"))
             .respond_with(ResponseTemplate::new(500))
