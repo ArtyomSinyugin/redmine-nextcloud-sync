@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 use chrono::NaiveDate;
 
@@ -43,7 +43,7 @@ pub fn calculate_workload(
         .filter(|member| member.enabled)
         .map(|member| (member.redmine_user_id, member))
         .collect();
-    let mut unique_issues: BTreeMap<u64, &Issue> = BTreeMap::new();
+    let mut unique_issues: HashMap<u64, &Issue> = HashMap::with_capacity(issues.len());
     for issue in issues {
         if !active_statuses.contains(&issue.status.id) {
             continue;

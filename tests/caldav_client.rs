@@ -9,6 +9,8 @@ use url::Url;
 use wiremock::matchers::{header, method, path_regex};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
+const OWNED_PAYLOAD: &str = "BEGIN:VCALENDAR\r\nX-REDMINE-SOURCE-ID:alt-orchestra\r\nX-SYNC-OWNER:redmine-nextcloud-sync\r\nEND:VCALENDAR\r\n";
+
 fn service_config() -> ServiceConfig {
     ServiceConfig {
         source_id: "alt-orchestra".to_owned(),
@@ -167,7 +169,7 @@ async fn create_resource_sends_put_with_if_none_match() {
 
     let client = client(&server.uri());
     let etag = client
-        .create_resource("rm-alt-orchestra-issue-381.ics", "BEGIN:VCALENDAR")
+        .create_resource("rm-alt-orchestra-issue-381.ics", OWNED_PAYLOAD)
         .await
         .expect("create must succeed");
     assert_eq!(etag, "\"new-etag\"");
@@ -191,7 +193,7 @@ async fn update_resource_sends_put_with_if_match() {
         .update_resource(
             "rm-alt-orchestra-issue-381.ics",
             "\"old-etag\"",
-            "BEGIN:VCALENDAR",
+            OWNED_PAYLOAD,
         )
         .await
         .expect("update must succeed");
@@ -260,15 +262,36 @@ async fn not_found_returns_protocol_error() {
     );
 }
 
-#[tokio::test]
-async fn is_managed_name_checks_prefix() {
-    let server = MockServer::start().await;
-    let client = client(&server.uri());
+#[test]
+fn is_managed_name_checks_prefix() {
+    let client = client("http://127.0.0.1:1");
 
     assert!(client.is_managed_name("rm-alt-orchestra-issue-381.ics"));
     assert!(client.is_managed_name("rm-alt-orchestra-summary-17.ics"));
     assert!(!client.is_managed_name("manual-meeting.ics"));
     assert!(!client.is_managed_name("rm-other-source-issue-1.ics"));
+}
+
+#[tokio::test]
+async fn refuses_unmanaged_name_and_unowned_payload_without_network_access() {
+    let client = client("http://127.0.0.1:1");
+
+    let unmanaged = client
+        .delete_resource("manual-meeting.ics", "\"etag\"")
+        .await;
+    assert!(matches!(
+        unmanaged,
+        Err(redmine_nextcloud_sync::error::Error::CalDavConflict(_))
+    ));
+
+    let unowned = client
+        .create_resource("rm-alt-orchestra-issue-381.ics", "BEGIN:VCALENDAR")
+        .await;
+    assert!(matches!(
+        unowned,
+        Err(redmine_nextcloud_sync::error::Error::CalDavConflict(_))
+    ));
+    assert!(!format!("{client:?}").contains("test-password"));
 }
 
 #[tokio::test]
@@ -298,7 +321,7 @@ async fn etag_conflict_returns_error_after_retry() {
         .update_resource(
             "rm-alt-orchestra-issue-381.ics",
             "\"stale-etag\"",
-            "BEGIN:VCALENDAR",
+            OWNED_PAYLOAD,
         )
         .await;
 

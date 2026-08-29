@@ -1,5 +1,3 @@
-use std::time::Duration;
-
 use thiserror::Error;
 use url::ParseError;
 
@@ -47,23 +45,8 @@ pub enum Error {
     CalDavProtocol(String),
     #[error("caldav conflict: {0}")]
     CalDavConflict(String),
-    #[error("request timed out after {0:?}")]
-    Timeout(Duration),
     #[error("invalid URL: {0}")]
     InvalidUrl(#[from] ParseError),
-}
-
-impl From<reqwest::Error> for Error {
-    fn from(source: reqwest::Error) -> Self {
-        if source.is_timeout() {
-            Self::Timeout(Duration::from_secs(0))
-        } else {
-            Self::RedmineRequest {
-                url: String::new(),
-                source,
-            }
-        }
-    }
 }
 
 /// Truncates a remote error body so diagnostics stay bounded and free of secrets.
@@ -80,19 +63,6 @@ pub fn truncate_error_body(body: &str) -> String {
     let mut truncated: String = body[..end].to_owned();
     truncated.push('…');
     truncated
-}
-
-impl Error {
-    /// Returns `true` when the failure is a transient network condition that
-    /// should be retried with backoff.
-    #[must_use]
-    pub fn is_retryable(&self) -> bool {
-        match self {
-            Self::Timeout(_) => true,
-            Self::RedmineRequest { source, .. } => source.is_connect() || source.is_timeout(),
-            _ => false,
-        }
-    }
 }
 
 #[cfg(test)]
@@ -113,13 +83,6 @@ mod tests {
     }
 
     #[test]
-    fn retryable_classification_covers_transient_failures_only() {
-        assert!(Error::Timeout(Duration::from_secs(1)).is_retryable());
-        assert!(!Error::RedmineAuthentication.is_retryable());
-        assert!(!Error::RedmineProtocol("bad json".to_owned()).is_retryable());
-    }
-
-    #[test]
     fn incomplete_snapshot_message_reports_reason_and_counts() {
         let error = Error::RedmineIncompleteSnapshot {
             reason: "page fetch failed",
@@ -128,10 +91,5 @@ mod tests {
         let message = error.to_string();
         assert!(message.contains("page fetch failed"));
         assert!(message.contains("100"));
-    }
-
-    #[test]
-    fn error_body_is_bounded() {
-        assert_eq!(MAX_ERROR_BODY, 200);
     }
 }

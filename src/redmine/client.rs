@@ -1,15 +1,18 @@
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
-use reqwest::{Certificate, Client as HttpClient};
+use futures_util::{StreamExt, stream};
+use reqwest::Client as HttpClient;
+use secrecy::{ExposeSecret, SecretString};
 use url::Url;
 
 use crate::{
     config::RedmineConfig,
     domain::Issue,
     error::{Error, truncate_error_body},
+    net::{is_retryable_status, load_ca_certs, sleep_before_retry},
 };
 
-use super::models::{InvalidDate, IssueDto, IssueStatusesResponse, IssuesResponse};
+use super::models::{IssueDto, IssueStatusesResponse, IssuesResponse};
 
 /// Maximum number of attempts per Redmine request (initial try + retries).
 const MAX_ATTEMPTS: u32 = 4;
@@ -24,7 +27,8 @@ pub struct Client {
 struct Inner {
     http: HttpClient,
     config: RedmineConfig,
-    api_key: String,
+    api_key: SecretString,
+    max_parallel_requests: usize,
 }
 
 impl Client {
@@ -38,6 +42,7 @@ impl Client {
         config: &RedmineConfig,
         api_key: String,
         request_timeout: Duration,
+        max_parallel_requests: usize,
         ca_file: Option<&std::path::Path>,
     ) -> Result<Self, Error> {
         let mut builder = HttpClient::builder()
@@ -59,7 +64,8 @@ impl Client {
             inner: Arc::new(Inner {
                 http,
                 config: config.clone(),
-                api_key,
+                api_key: api_key.into(),
+                max_parallel_requests,
             }),
         })
     }
@@ -76,53 +82,51 @@ impl Client {
     /// [`Error::RedmineUnexpectedStatus`], [`Error::RedmineIncompleteSnapshot`]
     /// or [`Error::RedmineProtocol`].
     pub async fn fetch_active_issues(&self) -> Result<Vec<Issue>, Error> {
-        let project_ids = self.inner.config.project_ids.clone();
-        let status_ids = self.inner.config.in_progress_status_ids.clone();
-
         // When `project_ids` is empty the spec allows all visible projects; a
         // single query without `project_id` covers that case.
-        let projects: Vec<u64> = if project_ids.is_empty() {
+        let projects: Vec<u64> = if self.inner.config.project_ids.is_empty() {
             vec![0]
         } else {
-            project_ids
+            self.inner.config.project_ids.clone()
         };
+        let queries = projects.iter().flat_map(|project_id| {
+            self.inner
+                .config
+                .in_progress_status_ids
+                .iter()
+                .map(move |status_id| (*project_id, *status_id))
+        });
+        let query_results =
+            stream::iter(queries)
+                .map(|(project_id, status_id)| async move {
+                    self.fetch_query(project_id, status_id).await
+                })
+                .buffer_unordered(self.inner.max_parallel_requests)
+                .collect::<Vec<_>>()
+                .await;
 
-        let mut collected: BTreeMap<u64, IssueDto> = BTreeMap::new();
-        for &project_id in &projects {
-            for &status_id in &status_ids {
-                // A page that fails mid-query (HTTP error, timeout, bad JSON)
-                // means the snapshot is incomplete: keep what we have and report
-                // the failure so no calendar deletion happens on partial data.
-                let Ok(expected) = self
-                    .fetch_query(project_id, status_id, &mut collected)
-                    .await
-                else {
-                    tracing::warn!("redmine query failed; snapshot is incomplete");
-                    return Err(Error::RedmineIncompleteSnapshot {
-                        reason: "page fetch failed",
-                        received: collected.len(),
-                    });
-                };
-                if expected > u64::try_from(collected.len()).unwrap_or(u64::MAX) {
-                    return Err(Error::RedmineIncompleteSnapshot {
-                        reason: "total_count mismatch",
-                        received: collected.len(),
-                    });
+        let mut collected: HashMap<u64, IssueDto> = HashMap::new();
+        for result in query_results {
+            let page_set = result.inspect_err(
+                |error| tracing::warn!(%error, "redmine query failed; snapshot aborted"),
+            )?;
+            for issue in page_set {
+                match collected.get_mut(&issue.id) {
+                    Some(current) if current.updated_on <= issue.updated_on => *current = issue,
+                    Some(_) => {}
+                    None => {
+                        collected.insert(issue.id, issue);
+                    }
                 }
             }
         }
 
-        match collected
+        let mut issues = collected
             .into_values()
             .map(IssueDto::into_domain)
-            .collect::<Result<Vec<_>, InvalidDate>>()
-        {
-            Ok(issues) => Ok(issues),
-            Err(invalid) => {
-                tracing::warn!("redmine returned an invalid date field");
-                Err(Error::RedmineProtocol(invalid.to_string()))
-            }
-        }
+            .collect::<Vec<_>>();
+        issues.sort_unstable_by_key(|issue| issue.id);
+        Ok(issues)
     }
 
     /// Fetches issue statuses (`GET /issue_statuses.json`).
@@ -133,7 +137,8 @@ impl Client {
     pub async fn fetch_issue_statuses(&self) -> Result<Vec<super::models::IssueStatusDto>, Error> {
         let url = self.inner.config.base_url.join("issue_statuses.json")?;
         let response: IssueStatusesResponse =
-            request_with_retries(&self.inner.http, &url, &self.inner.api_key).await?;
+            request_with_retries(&self.inner.http, &url, self.inner.api_key.expose_secret())
+                .await?;
         Ok(response.issue_statuses)
     }
 
@@ -161,76 +166,54 @@ impl Client {
             query.append_pair("offset", &offset.to_string());
         }
 
-        request_with_retries(&self.inner.http, &url, &self.inner.api_key).await
+        request_with_retries(&self.inner.http, &url, self.inner.api_key.expose_secret()).await
     }
 
-    /// Fetches every page of one project/status query into `collected`.
-    ///
-    /// Returns the number of unique issue ids collected from this query's pages.
-    /// A failed or invalid page propagates immediately so partial data never
-    /// looks complete; a mismatch between `total_count` and the number of rows
-    /// received is reported as an incomplete snapshot by the caller.
-    async fn fetch_query(
-        &self,
-        project_id: u64,
-        status_id: u64,
-        collected: &mut BTreeMap<u64, IssueDto>,
-    ) -> Result<u64, Error> {
+    /// Fetch every page for one project/status pair and validate its own envelope.
+    async fn fetch_query(&self, project_id: u64, status_id: u64) -> Result<Vec<IssueDto>, Error> {
         let mut offset: u64 = 0;
+        let mut expected_total = None;
+        let mut issues = Vec::new();
         loop {
             let page = self
                 .fetch_issues_page(project_id, status_id, offset)
                 .await?;
-            let total_count = page.total_count;
-            let fetched = u64::try_from(page.issues.len()).expect("page fits in u64");
-            for issue in page.issues {
-                // Keep the newest revision when the same issue id appears in
-                // several project/status queries.
-                match collected.get_mut(&issue.id) {
-                    Some(current) if current.updated_on <= issue.updated_on => *current = issue,
-                    Some(_) => {}
-                    None => {
-                        collected.insert(issue.id, issue);
-                    }
-                }
+            if page.offset != offset {
+                return Err(Error::RedmineIncompleteSnapshot {
+                    reason: "server returned an unexpected page offset",
+                    received: issues.len(),
+                });
             }
+            if expected_total.is_some_and(|total| total != page.total_count) {
+                return Err(Error::RedmineIncompleteSnapshot {
+                    reason: "total_count changed during pagination",
+                    received: issues.len(),
+                });
+            }
+            expected_total.get_or_insert(page.total_count);
+            let fetched = u64::try_from(page.issues.len()).map_err(|_| {
+                Error::RedmineProtocol("page contains too many issues to count".to_owned())
+            })?;
+            if fetched == 0 && offset < page.total_count {
+                return Err(Error::RedmineIncompleteSnapshot {
+                    reason: "pagination made no progress",
+                    received: issues.len(),
+                });
+            }
+            issues.extend(page.issues);
             tracing::debug!(
                 project_id,
                 status_id,
                 offset,
-                total_count,
+                total_count = page.total_count,
                 "redmine issues page fetched"
             );
-            if offset + fetched >= total_count {
-                // `total_count` counts rows, which may include duplicates of ids
-                // already collected; the caller compares it against the unique set.
-                return Ok(total_count);
+            if offset + fetched >= page.total_count {
+                return Ok(issues);
             }
-            offset += fetched.max(1);
+            offset += fetched;
         }
     }
-}
-
-/// Loads corporate CA certificates from a PEM bundle.
-///
-/// Certificate validation is never disabled; the bundle only extends the
-/// native root store.
-///
-/// # Errors
-///
-/// Returns [`Error::Configuration`] when the file cannot be read or parsed.
-fn load_ca_certs(ca_file: &std::path::Path) -> Result<Vec<Certificate>, Error> {
-    let pem = std::fs::read(ca_file).map_err(|source| crate::config::ConfigError::CaFile {
-        path: ca_file.to_path_buf(),
-        source,
-    })?;
-    let certs = Certificate::from_pem_bundle(&pem).map_err(|source| {
-        crate::config::ConfigError::Validation(format!(
-            "CA file {} does not contain a valid PEM certificate bundle: {source}",
-            ca_file.display()
-        ))
-    })?;
-    Ok(certs)
 }
 
 async fn request_with_retries<T>(http: &HttpClient, url: &Url, api_key: &str) -> Result<T, Error>
@@ -258,13 +241,13 @@ where
                     tracing::warn!(%url, %status, "redmine authentication failed");
                     return Err(Error::RedmineAuthentication);
                 }
-                let body = response.text().await.unwrap_or_default();
-                if is_retryable_status(status.as_u16()) && attempt < MAX_ATTEMPTS {
+                if is_retryable_status(status) && attempt < MAX_ATTEMPTS {
                     tracing::warn!(%url, %status, attempt, "redmine returned a retryable status");
+                    sleep_before_retry(attempt, response.headers()).await;
                     attempt += 1;
-                    sleep_backoff(attempt).await;
                     continue;
                 }
+                let body = response.text().await.unwrap_or_default();
                 return Err(Error::RedmineUnexpectedStatus {
                     url: url.to_string(),
                     status: status.as_u16(),
@@ -274,8 +257,8 @@ where
             Err(source) => {
                 if (source.is_connect() || source.is_timeout()) && attempt < MAX_ATTEMPTS {
                     tracing::warn!(%url, %source, attempt, "redmine request failed, retrying");
+                    sleep_before_retry(attempt, &reqwest::header::HeaderMap::new()).await;
                     attempt += 1;
-                    sleep_backoff(attempt).await;
                     continue;
                 }
                 return Err(Error::RedmineRequest {
@@ -285,33 +268,6 @@ where
             }
         }
     }
-}
-
-fn is_retryable_status(status: u16) -> bool {
-    matches!(status, 429 | 500 | 502 | 503 | 504)
-}
-
-/// Exponential backoff bases: 500 ms, 1 s, 2 s, 4 s, 8 s (capped).
-const BACKOFF_STEPS: [Duration; 5] = [
-    Duration::from_millis(500),
-    Duration::from_secs(1),
-    Duration::from_secs(2),
-    Duration::from_secs(4),
-    Duration::from_secs(8),
-];
-
-async fn sleep_backoff(attempt: u32) {
-    let step = BACKOFF_STEPS[(attempt.saturating_sub(1)) as usize % BACKOFF_STEPS.len()];
-    // Full jitter keeps retries from thundering-herding a recovering server.
-    // Draw an integer in [50%, 100%] of the base delay to avoid float casts.
-    let base_millis = u32::try_from(step.as_millis()).expect("backoff delay fits in u32");
-    let half = base_millis / 2;
-    let millis = if half == 0 {
-        base_millis
-    } else {
-        half + rand::random_range(0..=half)
-    };
-    tokio::time::sleep(Duration::from_millis(u64::from(millis))).await;
 }
 
 #[cfg(test)]
@@ -340,13 +296,14 @@ mod tests {
             &rt_config,
             "test-key".to_owned(),
             Duration::from_secs(5),
+            4,
             None,
         )
         .expect("test client must build")
     }
 
     fn client_with_config(cfg: &RedmineConfig) -> Client {
-        Client::new(cfg, "test-key".to_owned(), Duration::from_secs(5), None)
+        Client::new(cfg, "test-key".to_owned(), Duration::from_secs(5), 4, None)
             .expect("test client must build")
     }
 
@@ -438,6 +395,28 @@ mod tests {
             .await
             .expect("snapshot must succeed");
         assert_eq!(issues.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn rejects_page_that_makes_no_pagination_progress() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/issues.json"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "issues": [],
+                "total_count": 2,
+                "offset": 0,
+                "limit": 100
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let error = client(&server.uri())
+            .fetch_active_issues()
+            .await
+            .expect_err("empty intermediate page must abort");
+        assert!(matches!(error, Error::RedmineIncompleteSnapshot { .. }));
     }
 
     #[tokio::test]
@@ -538,10 +517,7 @@ mod tests {
                 .fetch_active_issues()
                 .await
                 .expect_err("authentication must fail");
-            assert!(
-                matches!(error, Error::RedmineIncompleteSnapshot { .. }),
-                "snapshot must be incomplete on auth failure ({status}): {error}"
-            );
+            assert!(matches!(error, Error::RedmineAuthentication));
         }
     }
 
@@ -559,10 +535,10 @@ mod tests {
             .fetch_active_issues()
             .await
             .expect_err("503 must fail after retries");
-        assert!(
-            matches!(error, Error::RedmineIncompleteSnapshot { .. }),
-            "snapshot must be incomplete on 503: {error}"
-        );
+        assert!(matches!(
+            error,
+            Error::RedmineUnexpectedStatus { status: 503, .. }
+        ));
     }
 
     #[tokio::test]
@@ -599,10 +575,10 @@ mod tests {
             .fetch_active_issues()
             .await
             .expect_err("failed page must abort the snapshot");
-        assert!(
-            matches!(error, Error::RedmineIncompleteSnapshot { .. }),
-            "snapshot must be reported incomplete, got: {error}"
-        );
+        assert!(matches!(
+            error,
+            Error::RedmineUnexpectedStatus { status: 500, .. }
+        ));
     }
 
     #[tokio::test]
@@ -623,10 +599,7 @@ mod tests {
             .fetch_active_issues()
             .await
             .expect_err("invalid JSON must fail");
-        assert!(
-            matches!(error, Error::RedmineIncompleteSnapshot { .. }),
-            "snapshot must be incomplete on bad JSON: {error}"
-        );
+        assert!(matches!(error, Error::RedmineProtocol(_)));
     }
 
     #[tokio::test]

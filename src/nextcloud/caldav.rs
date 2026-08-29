@@ -12,13 +12,14 @@
 
 use std::{sync::Arc, time::Duration};
 
-use base64::Engine;
-use reqwest::{Certificate, Client as HttpClient};
+use reqwest::Client as HttpClient;
+use secrecy::{ExposeSecret, SecretString};
 use url::Url;
 
 use crate::{
     config::{NextcloudConfig, ServiceConfig},
     error::Error,
+    net::{is_retryable_status, load_ca_certs, sleep_before_retry},
 };
 
 use super::multistatus::{Resource, parse_multistatus};
@@ -55,8 +56,10 @@ pub struct CalDavClient {
 struct Inner {
     http: HttpClient,
     calendar_url: Url,
+    source_id: String,
     source_id_prefix: String,
-    auth_header: String,
+    username: String,
+    app_password: SecretString,
 }
 
 impl CalDavClient {
@@ -90,21 +93,16 @@ impl CalDavClient {
             source,
         })?;
 
-        // Pre-compute the Authorization header so it is never logged.
-        let credentials = format!("{}:{}", nextcloud.username, app_password);
-        let auth_header = format!(
-            "Basic {}",
-            base64::engine::general_purpose::STANDARD.encode(credentials.as_bytes())
-        );
-
         let source_id_prefix = format!("rm-{}-", service.source_id);
 
         Ok(Self {
             inner: Arc::new(Inner {
                 http,
                 calendar_url: nextcloud.calendar_url.clone(),
+                source_id: service.source_id.clone(),
                 source_id_prefix,
-                auth_header,
+                username: nextcloud.username.clone(),
+                app_password: app_password.to_owned().into(),
             }),
         })
     }
@@ -154,15 +152,13 @@ impl CalDavClient {
     /// Returns [`Error::CalDavConflict`] on 409/412,
     /// [`Error::NextcloudAuthentication`] on 401/403.
     pub async fn create_resource(&self, name: &str, payload: &str) -> Result<String, Error> {
-        let url = self.resource_url(name);
+        self.ensure_owned_payload(payload)?;
+        let url = self.resource_url(name)?;
         let mut attempt = 1u32;
 
         loop {
             let result = self
-                .inner
-                .http
-                .put(url.clone())
-                .header("Authorization", &self.inner.auth_header)
+                .authenticated(self.inner.http.put(url.clone()))
                 .header("Content-Type", "text/calendar; charset=utf-8")
                 .header("If-None-Match", "*")
                 .body(payload.to_owned())
@@ -184,10 +180,10 @@ impl CalDavClient {
                         tracing::warn!(%url, %status, "nextcloud authentication failed");
                         return Err(Error::NextcloudAuthentication);
                     }
-                    if is_retryable_status(status.as_u16()) && attempt < MAX_ATTEMPTS {
+                    if is_retryable_status(status) && attempt < MAX_ATTEMPTS {
                         tracing::warn!(%url, %status, attempt, "caldav returned a retryable status");
+                        sleep_before_retry(attempt, response.headers()).await;
                         attempt += 1;
-                        sleep_backoff(attempt).await;
                         continue;
                     }
                     let body = response.text().await.unwrap_or_default();
@@ -200,8 +196,8 @@ impl CalDavClient {
                 Err(source) => {
                     if (source.is_connect() || source.is_timeout()) && attempt < MAX_ATTEMPTS {
                         tracing::warn!(%url, %source, attempt, "caldav request failed, retrying");
+                        sleep_before_retry(attempt, &reqwest::header::HeaderMap::new()).await;
                         attempt += 1;
-                        sleep_backoff(attempt).await;
                         continue;
                     }
                     return Err(Error::CalDavRequest {
@@ -226,16 +222,14 @@ impl CalDavClient {
         etag: &str,
         payload: &str,
     ) -> Result<String, Error> {
-        let url = self.resource_url(name);
+        self.ensure_owned_payload(payload)?;
+        let url = self.resource_url(name)?;
         let mut current_etag = etag.to_owned();
         let mut retried = false;
 
         for _ in 0..2 {
             let result = self
-                .inner
-                .http
-                .put(url.clone())
-                .header("Authorization", &self.inner.auth_header)
+                .authenticated(self.inner.http.put(url.clone()))
                 .header("Content-Type", "text/calendar; charset=utf-8")
                 .header("If-Match", &current_etag)
                 .body(payload.to_owned())
@@ -288,7 +282,9 @@ impl CalDavClient {
             }
         }
 
-        unreachable!("all paths in update_resource return")
+        Err(Error::CalDavConflict(format!(
+            "update {name}: retry budget exhausted"
+        )))
     }
 
     /// Deletes a calendar object using the provided ETag.
@@ -299,16 +295,13 @@ impl CalDavClient {
     /// Returns [`Error::CalDavConflict`] on 409,
     /// [`Error::NextcloudAuthentication`] on 401/403.
     pub async fn delete_resource(&self, name: &str, etag: &str) -> Result<(), Error> {
-        let url = self.resource_url(name);
+        let url = self.resource_url(name)?;
         let mut current_etag = etag.to_owned();
         let mut retried = false;
 
         for _ in 0..2 {
             let result = self
-                .inner
-                .http
-                .delete(url.clone())
-                .header("Authorization", &self.inner.auth_header)
+                .authenticated(self.inner.http.delete(url.clone()))
                 .header("If-Match", &current_etag)
                 .send()
                 .await;
@@ -354,7 +347,9 @@ impl CalDavClient {
             }
         }
 
-        unreachable!("all paths in delete_resource return")
+        Err(Error::CalDavConflict(format!(
+            "delete {name}: retry budget exhausted"
+        )))
     }
 
     /// Checks whether a resource name belongs to this service instance.
@@ -365,12 +360,9 @@ impl CalDavClient {
 
     /// Fetches the current ETag of a resource via PROPFIND Depth 0 on the object.
     async fn fetch_etag(&self, name: &str) -> Result<String, Error> {
-        let url = self.resource_url(name);
+        let url = self.resource_url(name)?;
         let result = self
-            .inner
-            .http
-            .request(propfind_method(), url.clone())
-            .header("Authorization", &self.inner.auth_header)
+            .authenticated(self.inner.http.request(propfind_method(), url.clone()))
             .header("Depth", "0")
             .header("Content-Type", "application/xml; charset=utf-8")
             .body(PROPFIND_DEPTH_0.to_owned())
@@ -413,10 +405,11 @@ impl CalDavClient {
 
         loop {
             let result = self
-                .inner
-                .http
-                .request(propfind_method(), self.inner.calendar_url.clone())
-                .header("Authorization", &self.inner.auth_header)
+                .authenticated(
+                    self.inner
+                        .http
+                        .request(propfind_method(), self.inner.calendar_url.clone()),
+                )
                 .header("Depth", depth.to_string())
                 .header("Content-Type", "application/xml; charset=utf-8")
                 .body(body.to_owned())
@@ -435,10 +428,10 @@ impl CalDavClient {
                         tracing::warn!(url = %self.inner.calendar_url, %status, "nextcloud authentication failed");
                         return Err(Error::NextcloudAuthentication);
                     }
-                    if is_retryable_status(status.as_u16()) && attempt < MAX_ATTEMPTS {
+                    if is_retryable_status(status) && attempt < MAX_ATTEMPTS {
                         tracing::warn!(url = %self.inner.calendar_url, %status, attempt, "caldav returned a retryable status");
+                        sleep_before_retry(attempt, response.headers()).await;
                         attempt += 1;
-                        sleep_backoff(attempt).await;
                         continue;
                     }
                     let body_text = response.text().await.unwrap_or_default();
@@ -451,8 +444,8 @@ impl CalDavClient {
                 Err(source) => {
                     if (source.is_connect() || source.is_timeout()) && attempt < MAX_ATTEMPTS {
                         tracing::warn!(url = %self.inner.calendar_url, %source, attempt, "caldav request failed, retrying");
+                        sleep_before_retry(attempt, &reqwest::header::HeaderMap::new()).await;
                         attempt += 1;
-                        sleep_backoff(attempt).await;
                         continue;
                     }
                     return Err(Error::CalDavRequest {
@@ -464,61 +457,45 @@ impl CalDavClient {
         }
     }
 
-    fn resource_url(&self, name: &str) -> Url {
-        let encoded = urlencoding::encode(name);
-        let base = self.inner.calendar_url.as_str();
-        let joined = if base.ends_with('/') {
-            format!("{base}{encoded}")
-        } else {
-            format!("{base}/{encoded}")
-        };
-        Url::parse(&joined).expect("calendar URL + encoded name is always a valid URL")
+    fn authenticated(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        request.basic_auth(
+            &self.inner.username,
+            Some(self.inner.app_password.expose_secret()),
+        )
+    }
+
+    fn resource_url(&self, name: &str) -> Result<Url, Error> {
+        if !self.is_managed_name(name) {
+            return Err(Error::CalDavConflict(format!(
+                "refusing to access unmanaged resource {name}"
+            )));
+        }
+        let mut url = self.inner.calendar_url.clone();
+        url.path_segments_mut()
+            .map_err(|()| {
+                Error::CalDavProtocol("calendar URL cannot contain resources".to_owned())
+            })?
+            .pop_if_empty()
+            .push(name);
+        Ok(url)
+    }
+
+    fn ensure_owned_payload(&self, payload: &str) -> Result<(), Error> {
+        let has_owner = payload
+            .lines()
+            .any(|line| line.trim_end() == "X-SYNC-OWNER:redmine-nextcloud-sync");
+        let source_marker = format!("X-REDMINE-SOURCE-ID:{}", self.inner.source_id);
+        let has_source = payload.lines().any(|line| line.trim_end() == source_marker);
+        if !has_owner || !has_source {
+            return Err(Error::CalDavConflict(
+                "refusing to write payload without matching ownership markers".to_owned(),
+            ));
+        }
+        Ok(())
     }
 }
 
 /// PROPFIND is not a standard HTTP method constant in the `http` crate.
 fn propfind_method() -> reqwest::Method {
     reqwest::Method::from_bytes(b"PROPFIND").expect("PROPFIND is a valid method token")
-}
-
-/// Loads corporate CA certificates from a PEM bundle.
-///
-/// Certificate validation is never disabled; the bundle only extends the
-/// native root store.
-fn load_ca_certs(ca_file: &std::path::Path) -> Result<Vec<Certificate>, Error> {
-    let pem = std::fs::read(ca_file).map_err(|source| crate::config::ConfigError::CaFile {
-        path: ca_file.to_path_buf(),
-        source,
-    })?;
-    let certs = Certificate::from_pem_bundle(&pem).map_err(|source| {
-        crate::config::ConfigError::Validation(format!(
-            "CA file {} does not contain a valid PEM certificate bundle: {source}",
-            ca_file.display()
-        ))
-    })?;
-    Ok(certs)
-}
-
-fn is_retryable_status(status: u16) -> bool {
-    matches!(status, 429 | 500 | 502 | 503 | 504)
-}
-
-const BACKOFF_STEPS: [Duration; 5] = [
-    Duration::from_millis(500),
-    Duration::from_secs(1),
-    Duration::from_secs(2),
-    Duration::from_secs(4),
-    Duration::from_secs(8),
-];
-
-async fn sleep_backoff(attempt: u32) {
-    let step = BACKOFF_STEPS[(attempt.saturating_sub(1)) as usize % BACKOFF_STEPS.len()];
-    let base_millis = u32::try_from(step.as_millis()).expect("backoff delay fits in u32");
-    let half = base_millis / 2;
-    let millis = if half == 0 {
-        base_millis
-    } else {
-        half + rand::random_range(0..=half)
-    };
-    tokio::time::sleep(Duration::from_millis(u64::from(millis))).await;
 }

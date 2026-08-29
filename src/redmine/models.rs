@@ -1,5 +1,5 @@
-use chrono::{DateTime, Utc};
-use serde::Deserialize;
+use chrono::{DateTime, NaiveDate, Utc};
+use serde::{Deserialize, Deserializer};
 
 use crate::domain::Issue;
 
@@ -7,11 +7,8 @@ use crate::domain::Issue;
 #[derive(Debug, Clone, Deserialize)]
 pub struct IssuesResponse {
     pub issues: Vec<IssueDto>,
-    #[serde(default)]
     pub total_count: u64,
-    #[serde(default)]
     pub offset: u64,
-    #[serde(default)]
     pub limit: u64,
 }
 
@@ -26,10 +23,10 @@ pub struct IssueDto {
     pub status: ReferenceDto,
     #[serde(default)]
     pub assigned_to: Option<ReferenceDto>,
-    #[serde(default)]
-    pub start_date: Option<String>,
-    #[serde(default)]
-    pub due_date: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_optional_date")]
+    pub start_date: Option<NaiveDate>,
+    #[serde(default, deserialize_with = "deserialize_optional_date")]
+    pub due_date: Option<NaiveDate>,
     pub updated_on: DateTime<Utc>,
 }
 
@@ -57,33 +54,18 @@ pub struct IssueStatusDto {
     pub is_closed: bool,
 }
 
-/// Error produced when a Redmine date field is present but not `YYYY-MM-DD`.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("field {field} has value {value:?}, expected YYYY-MM-DD")]
-pub struct InvalidDate {
-    pub field: &'static str,
-    pub value: String,
-}
-
 impl IssueDto {
-    /// Converts the wire model into the domain model.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`InvalidDate`] when `start_date` or `due_date` is not a valid
-    /// `YYYY-MM-DD` date.
-    pub fn into_domain(self) -> Result<Issue, InvalidDate> {
-        let start_date = parse_optional_date("start_date", self.start_date.as_deref())?;
-        let due_date = parse_optional_date("due_date", self.due_date.as_deref())?;
-        Ok(Issue {
+    /// Convert the validated transport model into the domain model.
+    pub fn into_domain(self) -> Issue {
+        Issue {
             id: self.id,
             project: ReferenceDto::into_domain(self.project),
             status: ReferenceDto::into_domain(self.status),
             assigned_to: self.assigned_to.map(ReferenceDto::into_domain),
-            start_date,
-            due_date,
+            start_date: self.start_date,
+            due_date: self.due_date,
             updated_on: self.updated_on,
-        })
+        }
     }
 }
 
@@ -96,22 +78,17 @@ impl ReferenceDto {
     }
 }
 
-fn parse_optional_date(
-    field: &'static str,
-    raw: Option<&str>,
-) -> Result<Option<chrono::NaiveDate>, InvalidDate> {
-    let Some(raw) = raw else {
-        return Ok(None);
-    };
-    if raw.is_empty() {
-        return Ok(None);
-    }
-    chrono::NaiveDate::parse_from_str(raw, "%Y-%m-%d")
-        .map(Some)
-        .map_err(|_| InvalidDate {
-            field,
-            value: raw.to_owned(),
+fn deserialize_optional_date<'de, D>(deserializer: D) -> Result<Option<NaiveDate>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Option::<String>::deserialize(deserializer)?;
+    value
+        .filter(|value| !value.is_empty())
+        .map(|value| {
+            NaiveDate::parse_from_str(&value, "%Y-%m-%d").map_err(serde::de::Error::custom)
         })
+        .transpose()
 }
 
 #[cfg(test)]
@@ -120,7 +97,10 @@ mod tests {
 
     use super::*;
 
-    fn response(value: serde_json::Value) -> IssuesResponse {
+    fn response(mut value: serde_json::Value) -> IssuesResponse {
+        let object = value.as_object_mut().expect("response object");
+        object.entry("offset").or_insert_with(|| json!(0));
+        object.entry("limit").or_insert_with(|| json!(100));
         serde_json::from_value(value).expect("test payload must deserialize")
     }
 
@@ -142,10 +122,7 @@ mod tests {
         });
         let parsed = response(value);
         assert_eq!(parsed.total_count, 1);
-        let issue = parsed.issues[0]
-            .clone()
-            .into_domain()
-            .expect("dates are valid");
+        let issue = parsed.issues[0].clone().into_domain();
         assert_eq!(issue.id, 381);
         assert_eq!(issue.project.name, "Orchestra");
         assert_eq!(
@@ -175,7 +152,7 @@ mod tests {
         });
         let parsed = response(value);
         assert_eq!(parsed.issues.len(), 1);
-        let issue = parsed.issues[0].clone().into_domain().expect("no dates");
+        let issue = parsed.issues[0].clone().into_domain();
         assert_eq!(issue.start_date, None);
         assert_eq!(issue.due_date, None);
         assert_eq!(issue.assigned_to, None);
@@ -195,10 +172,7 @@ mod tests {
             "total_count": 1
         });
         let parsed = response(value);
-        let issue = parsed.issues[0]
-            .clone()
-            .into_domain()
-            .expect("empty dates are missing");
+        let issue = parsed.issues[0].clone().into_domain();
         assert_eq!(issue.start_date, None);
         assert_eq!(issue.due_date, None);
     }
@@ -216,13 +190,7 @@ mod tests {
             }],
             "total_count": 1
         });
-        let parsed = response(value);
-        let error = parsed.issues[0]
-            .clone()
-            .into_domain()
-            .expect_err("bad date");
-        assert_eq!(error.field, "start_date");
-        assert_eq!(error.value, "13/07/2026");
+        assert!(serde_json::from_value::<IssuesResponse>(value).is_err());
     }
 
     #[test]
@@ -237,16 +205,5 @@ mod tests {
         let parsed: IssueStatusesResponse = serde_json::from_value(value).expect("valid payload");
         assert_eq!(parsed.issue_statuses.len(), 3);
         assert!(parsed.issue_statuses[2].is_closed);
-    }
-
-    #[test]
-    fn defaults_missing_pagination_fields() {
-        let value = json!({
-            "issues": [],
-            "total_count": 0
-        });
-        let parsed = response(value);
-        assert_eq!(parsed.offset, 0);
-        assert_eq!(parsed.limit, 0);
     }
 }

@@ -54,11 +54,11 @@ pub struct EventPayload {
 
 /// Render parameters shared by task and summary events.
 #[derive(Debug, Clone, Copy)]
-pub struct RenderContext {
+pub struct RenderContext<'a> {
     /// Configured `source_id` used in UIDs and `X-REDMINE-SOURCE-ID`.
-    pub source_id: &'static str,
+    pub source_id: &'a str,
     /// Base URL of the Redmine instance for the event `URL` property.
-    pub redmine_base_url: &'static str,
+    pub redmine_base_url: &'a str,
     /// `DTSTAMP` value; only changes when the logical content changes.
     pub dtstamp: DateTime<Utc>,
     /// `LAST-MODIFIED` value; kept in sync with `dtstamp`.
@@ -80,7 +80,7 @@ pub fn build_task_event(
     active_count: usize,
     overdue: bool,
     colors: &ColorPalette,
-    ctx: RenderContext,
+    ctx: RenderContext<'_>,
 ) -> Result<EventPayload, CalendarError> {
     let range = crate::domain::event_date_range(issue)?;
     let Some(range) = range else {
@@ -159,7 +159,7 @@ pub fn build_member_summary_event(
     overdue_count: usize,
     today: NaiveDate,
     colors: &ColorPalette,
-    ctx: RenderContext,
+    ctx: RenderContext<'_>,
 ) -> Result<EventPayload, CalendarError> {
     let RenderContext {
         source_id,
@@ -417,7 +417,7 @@ mod tests {
         NaiveDate::from_ymd_opt(2026, 7, day).expect("valid date")
     }
 
-    fn ctx(sequence: u32) -> RenderContext {
+    fn ctx(sequence: u32) -> RenderContext<'static> {
         RenderContext {
             source_id: "alt-orchestra",
             redmine_base_url: "https://redmine.example.test",
