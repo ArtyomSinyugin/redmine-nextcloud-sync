@@ -1,0 +1,117 @@
+name: Release
+
+# Builds the application image, scans it, and publishes the image + Helm chart.
+# The chart is published only after the corresponding image is pushed (k8s.md
+# stage 29). Registry credentials are expected as GitHub secrets; the base
+# images are pinned by digest for reproducible builds.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Application version to release (e.g. 0.1.0)"
+        required: true
+        type: string
+
+env:
+  REGISTRY: registry.altlinux.org
+  IMAGE_NAME: alt/redmine-nextcloud-sync
+  # Pin base images by digest for reproducible release builds. Update via a
+  # controlled commit, not on the runner.
+  BUILD_IMAGE_DIGEST: sha256:33b94e628d268d0987f2d6b78fbae9ffc5cdd456580f45c5381308acc147daa7
+  RUNTIME_IMAGE_DIGEST: sha256:7d52c324e4a552452fbe16ac5c0f1400e5c531ff88920dbd60ff0c872f57d798
+
+jobs:
+  quality-gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        run: |
+          rustup update stable
+          rustup default stable
+          rustup component add clippy rustfmt
+      - name: Format check
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --all-targets --all-features -- -D warnings
+      - name: Tests
+        run: cargo test --all-targets
+
+  build-and-publish-image:
+    needs: quality-gate
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+      - name: Log in to the registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ secrets.REGISTRY_USER }}
+          password: ${{ secrets.REGISTRY_TOKEN }}
+      - name: Extract metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          tags: |
+            type=raw,value=${{ github.event.inputs.version }}
+            type=sha,prefix=sha-
+      - name: Build and push the image
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            VERSION=${{ github.event.inputs.version }}
+            REVISION=${{ github.sha }}
+            BUILD_IMAGE=registry.altlinux.org/p11/base@${{ env.BUILD_IMAGE_DIGEST }}
+            RUNTIME_IMAGE=registry.altlinux.org/p11/distroless-base@${{ env.RUNTIME_IMAGE_DIGEST }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Container smoke test
+        run: |
+          docker run --rm ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ github.event.inputs.version }} --version
+      - name: Scan the image
+        uses: aquasecurity/trivy-action@0.24.0
+        with:
+          image-ref: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ github.event.inputs.version }}
+          format: table
+          exit-code: "1"
+          severity: CRITICAL,HIGH
+
+  package-and-publish-chart:
+    needs: build-and-publish-image
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Helm
+        uses: azure/setup-helm@v4
+        with:
+          version: v3.16.0
+      - name: Chart render tests
+        run: bash charts/redmine-nextcloud-sync/ci/render-tests.sh
+      - name: Lint the chart
+        run: |
+          helm lint --strict charts/redmine-nextcloud-sync \
+            -f charts/redmine-nextcloud-sync/ci/minimal-values.yaml
+      - name: Log in to the registry (OCI)
+        run: echo "${{ secrets.REGISTRY_TOKEN }}" | helm registry login ${{ env.REGISTRY }} -u "${{ secrets.REGISTRY_USER }}" --password-stdin
+      - name: Package and push the chart (OCI)
+        run: |
+          helm package charts/redmine-nextcloud-sync -d dist/
+          helm push dist/redmine-nextcloud-sync-*.tgz oci://${{ env.REGISTRY }}/charts
+        # If registry.altlinux.org does not accept Helm OCI media types in this
+        # namespace, fall back to publishing the .tgz as a release artifact or
+        # a classic Helm repository (k8s.md stage 45).
