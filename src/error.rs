@@ -45,6 +45,8 @@ pub enum Error {
     CalDavProtocol(String),
     #[error("caldav conflict: {0}")]
     CalDavConflict(String),
+    #[error("service is shutting down")]
+    Shutdown,
     #[error(transparent)]
     StateDatabase(#[from] StateError),
     #[error("invalid URL: {0}")]

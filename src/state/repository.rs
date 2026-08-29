@@ -45,9 +45,10 @@ pub enum StateError {
 ///
 /// The connection is created with a busy timeout and foreign keys enabled so a
 /// concurrent instance or a crashed previous run cannot leave the file locked
-/// forever.
+/// forever. The inner mutex makes the repository `Sync` while still keeping all
+/// rusqlite calls synchronous (rusqlite connections are not `Sync`).
 pub struct StateRepository {
-    connection: Connection,
+    connection: std::sync::Mutex<Connection>,
 }
 
 impl std::fmt::Debug for StateRepository {
@@ -88,7 +89,13 @@ impl StateRepository {
 
         super::migrations::migrate(&connection).map_err(StateError::Sqlite)?;
 
-        Ok(Self { connection })
+        Ok(Self {
+            connection: std::sync::Mutex::new(connection),
+        })
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.connection.lock().expect("state lock is not poisoned")
     }
 
     /// Returns every managed object for the given source id.
@@ -97,7 +104,8 @@ impl StateRepository {
     ///
     /// Returns [`StateError::Sqlite`] when the query fails.
     pub fn list_managed(&self, source_id: &str) -> Result<Vec<ManagedObject>, StateError> {
-        let mut statement = self.connection.prepare(
+        let connection = self.lock();
+        let mut statement = connection.prepare(
             "SELECT source_id, object_kind, object_id, href, uid, etag, payload_hash, sequence
                  FROM managed_objects WHERE source_id = ?1",
         )?;
@@ -111,7 +119,8 @@ impl StateRepository {
     ///
     /// Returns [`StateError::Sqlite`] when the statement fails.
     pub fn upsert_managed(&self, object: &ManagedObject) -> Result<(), StateError> {
-        self.connection.execute(
+        let connection = self.lock();
+        connection.execute(
             r"INSERT INTO managed_objects (
                 source_id, object_kind, object_id, href, uid, etag, payload_hash,
                 sequence, updated_at
@@ -149,7 +158,8 @@ impl StateRepository {
         object_kind: &str,
         object_id: &str,
     ) -> Result<(), StateError> {
-        self.connection.execute(
+        let connection = self.lock();
+        connection.execute(
             "DELETE FROM managed_objects WHERE source_id = ?1 AND object_kind = ?2 AND object_id = ?3",
             params![source_id, object_kind, object_id],
         )?;
@@ -162,7 +172,8 @@ impl StateRepository {
     ///
     /// Returns [`StateError::Sqlite`] when the statement fails.
     pub fn start_run(&self, run_id: &str, started_at: &str) -> Result<(), StateError> {
-        self.connection.execute(
+        let connection = self.lock();
+        connection.execute(
             "INSERT INTO sync_runs (run_id, started_at, status) VALUES (?1, ?2, 'running')",
             params![run_id, started_at],
         )?;
@@ -181,7 +192,8 @@ impl StateRepository {
         counters: RunCounters,
         error_message: Option<&str>,
     ) -> Result<(), StateError> {
-        self.connection.execute(
+        let connection = self.lock();
+        connection.execute(
             r"UPDATE sync_runs SET finished_at = datetime('now'), status = ?2, fetched_issues = ?3, created_objects = ?4, updated_objects = ?5, deleted_objects = ?6, error_message = ?7 WHERE run_id = ?1;",
             params![
                 run_id,
@@ -194,6 +206,23 @@ impl StateRepository {
             ],
         )?;
         Ok(())
+    }
+
+    /// Returns the finish timestamp (UTC, RFC 3339) of the most recent
+    /// successful run, if any. Used by readiness checks.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StateError::Sqlite`] when the query fails.
+    pub fn last_success_time(&self) -> Result<Option<String>, StateError> {
+        let connection = self.lock();
+        let sql = "SELECT finished_at FROM sync_runs WHERE status = 'success' ORDER BY rowid DESC LIMIT 1";
+        let mut statement = connection.prepare(sql)?;
+        let mut rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+        match rows.next() {
+            Some(row) => Ok(Some(row?)),
+            None => Ok(None),
+        }
     }
 }
 

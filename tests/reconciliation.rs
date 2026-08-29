@@ -103,6 +103,10 @@ fn params(issues: Vec<Issue>) -> OwnedRunParams {
         today: NaiveDate::from_ymd_opt(2026, 7, 25).expect("date"),
         colors: colors(),
         dry_run: false,
+        dtstamp: Utc
+            .with_ymd_and_hms(2026, 7, 13, 9, 0, 0)
+            .single()
+            .expect("ts"),
     }
 }
 

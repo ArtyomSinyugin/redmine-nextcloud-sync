@@ -3,7 +3,7 @@
 
 //! Orchestrates a single full synchronization cycle.
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
 use crate::{
@@ -39,6 +39,8 @@ pub struct RunParams<'a> {
     pub colors: &'a ColorPalette,
     /// When `true`, the plan is computed but no CalDAV writes occur.
     pub dry_run: bool,
+    /// The timestamp used for `DTSTAMP`/`LAST-MODIFIED` in built events.
+    pub dtstamp: DateTime<Utc>,
 }
 
 /// Builds a [`RunParams`] from owned values, borrowing them for `'static`.
@@ -55,6 +57,7 @@ pub struct OwnedRunParams {
     pub today: chrono::NaiveDate,
     pub colors: ColorPalette,
     pub dry_run: bool,
+    pub dtstamp: DateTime<Utc>,
 }
 
 impl OwnedRunParams {
@@ -70,6 +73,7 @@ impl OwnedRunParams {
             today: self.today,
             colors: &self.colors,
             dry_run: self.dry_run,
+            dtstamp: self.dtstamp,
         }
     }
 }
@@ -100,7 +104,7 @@ pub async fn run_sync_once(
         in_progress_status_ids: params.in_progress_status_ids,
         today: params.today,
         colors: params.colors,
-        dtstamp: Utc::now(),
+        dtstamp: params.dtstamp,
     });
 
     // Current state from the live calendar and from SQLite. Only managed objects

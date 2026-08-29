@@ -89,13 +89,16 @@ impl Client {
         } else {
             self.inner.config.project_ids.clone()
         };
-        let queries = projects.iter().flat_map(|project_id| {
-            self.inner
-                .config
-                .in_progress_status_ids
-                .iter()
-                .map(move |status_id| (*project_id, *status_id))
-        });
+        let queries: Vec<(u64, u64)> = projects
+            .iter()
+            .flat_map(|project_id| {
+                self.inner
+                    .config
+                    .in_progress_status_ids
+                    .iter()
+                    .map(move |status_id| (*project_id, *status_id))
+            })
+            .collect();
         let query_results =
             stream::iter(queries)
                 .map(|(project_id, status_id)| async move {
