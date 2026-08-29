@@ -120,7 +120,7 @@ pub fn team() -> Vec<TeamMember> {
 /// Minimal owned VEVENT payload for a managed resource name.
 pub fn owned_payload(uid: &str) -> String {
     format!(
-        "BEGIN:VCALENDAR\r\nUID:{uid}@redmine-nextcloud-sync\r\nX-SYNC-OWNER:redmine-nextcloud-sync\r\nX-REDMINE-SOURCE-ID:{SOURCE}\r\nEND:VCALENDAR"
+        "BEGIN:VCALENDAR\r\nUID:{uid}@redmine-nextcloud-sync\r\nSEQUENCE:1\r\nX-SYNC-OWNER:redmine-nextcloud-sync\r\nX-REDMINE-SOURCE-ID:{SOURCE}\r\nEND:VCALENDAR"
     )
 }
 

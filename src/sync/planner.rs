@@ -33,6 +33,8 @@ pub struct DesiredEvent {
     /// CalDAV resource file name, e.g. `rm-alt-orchestra-issue-381.ics`.
     pub name: String,
     pub uid: String,
+    /// Live ETag for an update; absent for a create.
+    pub etag: Option<crate::nextcloud::EntityTag>,
     /// SHA-256 hex digest of the logical spec used for change detection.
     pub payload_hash: String,
     /// iCalendar revision written to `SEQUENCE`.
@@ -51,6 +53,15 @@ pub struct PlannedDelete {
     pub object_id: String,
     /// CalDAV resource file name.
     pub name: String,
+    pub uid: String,
+    pub etag: crate::nextcloud::EntityTag,
+}
+
+/// SQLite metadata whose CalDAV resource no longer exists.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StateObjectKey {
+    pub kind: String,
+    pub object_id: String,
 }
 
 /// A complete sync plan for one cycle.
@@ -61,7 +72,7 @@ pub struct SyncPlan {
     /// Current-state objects (by `name`) that are not in the desired set.
     pub deletes: Vec<PlannedDelete>,
     /// SQLite rows whose resources no longer exist in CalDAV.
-    pub orphaned_state: Vec<PlannedDelete>,
+    pub orphaned_state: Vec<StateObjectKey>,
 }
 
 /// Computes the desired calendar objects for a complete Redmine snapshot.
@@ -159,6 +170,7 @@ fn desired_from_spec(spec: crate::calendar::EventSpec) -> DesiredEvent {
         object_id,
         name,
         uid,
+        etag: None,
         payload_hash,
         sequence: 0,
         ics: String::new(),

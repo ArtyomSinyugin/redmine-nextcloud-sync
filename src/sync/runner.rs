@@ -78,9 +78,8 @@ impl OwnedRunParams {
 
 /// Runs one complete reconciliation cycle against the live calendar and SQLite.
 ///
-/// Deletions are only attempted for objects whose ownership is confirmed either by a
-/// reliable SQLite row or by fetching and inspecting the object's content. Foreign
-/// objects (no managed prefix) are never touched.
+/// Deletions are only attempted after UID and ownership are confirmed from the
+/// `calendar-data` returned by the listing REPORT. Foreign objects are never touched.
 ///
 /// # Errors
 ///
@@ -91,14 +90,12 @@ pub async fn run_sync_once(
     state: &StateRepository,
 ) -> Result<SyncOutcome, Error> {
     let state_rows = state.list_managed(params.source_id)?;
-    let (plan, current, workload) = build_plan(params, caldav, &state_rows).await?;
+    let (plan, workload) = build_plan(params, caldav, &state_rows).await?;
     apply_plan(ApplyPlan {
         params,
         caldav,
         state,
         plan,
-        current: &current,
-        state_rows: &state_rows,
         workload,
         run: Some((Uuid::new_v4().to_string(), now_rfc3339())),
     })
@@ -116,7 +113,7 @@ pub async fn run_sync_dry_run(
     caldav: &CalDavClient,
     state_rows: &[ManagedObject],
 ) -> Result<SyncOutcome, Error> {
-    let (plan, _, workload) = build_plan(params, caldav, state_rows).await?;
+    let (plan, workload) = build_plan(params, caldav, state_rows).await?;
     Ok(SyncOutcome {
         fetched_issues: params.issues.len(),
         created: plan.creates.len(),
@@ -130,14 +127,7 @@ async fn build_plan(
     params: &RunParams<'_>,
     caldav: &CalDavClient,
     state_rows: &[ManagedObject],
-) -> Result<
-    (
-        super::planner::SyncPlan,
-        Vec<crate::nextcloud::multistatus::Resource>,
-        WorkloadSnapshot,
-    ),
-    Error,
-> {
+) -> Result<(super::planner::SyncPlan, WorkloadSnapshot), Error> {
     let workload = calculate_workload(
         params.issues,
         params.team,
@@ -169,7 +159,7 @@ async fn build_plan(
         params.dtstamp,
     )?;
 
-    Ok((plan, current, workload))
+    Ok((plan, workload))
 }
 
 /// The inputs for applying one reconciliation plan to CalDAV and SQLite.
@@ -178,8 +168,6 @@ struct ApplyPlan<'a> {
     caldav: &'a CalDavClient,
     state: &'a StateRepository,
     plan: super::planner::SyncPlan,
-    current: &'a [crate::nextcloud::multistatus::Resource],
-    state_rows: &'a [ManagedObject],
     workload: WorkloadSnapshot,
     run: Option<(String, String)>,
 }
@@ -191,8 +179,6 @@ async fn apply_plan(inputs: ApplyPlan<'_>) -> Result<SyncOutcome, Error> {
         caldav,
         state,
         plan,
-        current,
-        state_rows,
         workload,
         run,
     } = inputs;
@@ -203,9 +189,6 @@ async fn apply_plan(inputs: ApplyPlan<'_>) -> Result<SyncOutcome, Error> {
         deleted: 0,
         workload,
     };
-    // Every update/delete in the plan refers to a resource observed in the live
-    // listing; a missing ETag is an error, never a silent skip.
-    let etags = index_etags(current)?;
     let mut deletes: Vec<(String, String, String)> = plan
         .orphaned_state
         .iter()
@@ -226,17 +209,11 @@ async fn apply_plan(inputs: ApplyPlan<'_>) -> Result<SyncOutcome, Error> {
         upserts.push(managed_object(params.source_id, &event, etag));
         outcome.created += 1;
     }
-    let state_keys: std::collections::HashSet<(String, String)> = state_rows
-        .iter()
-        .map(|row| (row.object_kind.clone(), row.object_id.clone()))
-        .collect();
-    for (event, etag) in
-        apply_updates(caldav, plan.updates, &etags, &state_keys, parallelism).await?
-    {
+    for (event, etag) in apply_updates(caldav, plan.updates, parallelism).await? {
         upserts.push(managed_object(params.source_id, &event, etag));
         outcome.updated += 1;
     }
-    for deletion in apply_deletes(caldav, plan.deletes, &etags, parallelism).await? {
+    for deletion in apply_deletes(caldav, plan.deletes, parallelism).await? {
         deletes.push((
             params.source_id.to_owned(),
             deletion.kind,
@@ -281,40 +258,18 @@ async fn apply_creates(
     Ok(upserts)
 }
 
-/// Updates every planned object with bounded concurrency, verifying ownership
-/// from the live payload when no SQLite row confirms it.
+/// Updates every planned object with bounded concurrency.
 async fn apply_updates(
     caldav: &CalDavClient,
     updates: Vec<DesiredEvent>,
-    etags: &std::collections::HashMap<String, EntityTag>,
-    state_keys: &std::collections::HashSet<(String, String)>,
     parallelism: usize,
 ) -> Result<Vec<(DesiredEvent, EntityTag)>, Error> {
     let mut upserts = Vec::new();
     let mut pending = stream::iter(updates)
-        .map(|event| {
-            let etag = live_etag(etags, &event.name)?;
-            let confirmed = state_keys
-                .contains(&(event.kind.clone(), event.object_id.clone()));
-            Ok::<_, Error>((event, etag, confirmed))
-        })
-        .map(|item| async move {
-            let (event, etag, confirmed) = item?;
-            if !confirmed {
-                // No confirming SQLite row: prove ownership from the live
-                // payload before overwriting it.
-                match caldav.get_resource(&event.name).await {
-                    Ok(body) if caldav.is_owned_payload(&body) => {}
-                    Ok(_) => {
-                        tracing::warn!(name = %event.name, "refusing to update unowned object");
-                        return Err(Error::OwnershipConflict { name: event.name.clone() });
-                    }
-                    Err(error) => {
-                        tracing::warn!(name = %event.name, %error, "could not verify ownership before update; skipping");
-                        return Err(error);
-                    }
-                }
-            }
+        .map(|event| async move {
+            let etag = event.etag.clone().ok_or_else(|| Error::MissingEntityTag {
+                resource: event.name.clone(),
+            })?;
             let result = caldav.update_resource(&event.name, &etag, &event.ics).await;
             crate::telemetry::record_caldav("update", result.is_ok());
             result.map(|new_etag| (event, new_etag))
@@ -326,83 +281,24 @@ async fn apply_updates(
     Ok(upserts)
 }
 
-/// Deletes every planned object with bounded concurrency. The live payload must
-/// carry both ownership markers before any DELETE; unowned objects are skipped.
+/// Deletes every ownership-verified planned object with bounded concurrency.
 async fn apply_deletes(
     caldav: &CalDavClient,
     deletes: Vec<PlannedDelete>,
-    etags: &std::collections::HashMap<String, EntityTag>,
     parallelism: usize,
 ) -> Result<Vec<PlannedDelete>, Error> {
     let mut removed = Vec::new();
     let mut pending = stream::iter(deletes)
-        .map(|deletion| {
-            let etag = live_etag(etags, &deletion.name)?;
-            Ok::<_, Error>((deletion, etag))
-        })
-        .map(|item| async move {
-            let (deletion, etag) = item?;
-            // A SQLite row is metadata, not proof of ownership: the live
-            // payload must carry both ownership markers before any DELETE.
-            match caldav.get_resource(&deletion.name).await {
-                Ok(body) if caldav.is_owned_payload(&body) => {}
-                Ok(_) => {
-                    tracing::warn!(name = %deletion.name, "refusing to delete unowned object");
-                    return Ok(None);
-                }
-                Err(error) => {
-                    tracing::warn!(name = %deletion.name, %error, "could not verify ownership before delete; skipping");
-                    return Ok(None);
-                }
-            }
-            let result = caldav.delete_resource(&deletion.name, &etag).await;
+        .map(|deletion| async move {
+            let result = caldav.delete_resource(&deletion.name, &deletion.etag).await;
             crate::telemetry::record_caldav("delete", result.is_ok());
-            result.map(|()| Some(deletion))
+            result.map(|()| deletion)
         })
         .buffer_unordered(parallelism);
     while let Some(result) = pending.next().await {
-        if let Some(deletion) = result? {
-            removed.push(deletion);
-        }
+        removed.push(result?);
     }
     Ok(removed)
-}
-
-fn index_etags(
-    resources: &[crate::nextcloud::multistatus::Resource],
-) -> Result<std::collections::HashMap<String, EntityTag>, Error> {
-    let mut etags = std::collections::HashMap::new();
-    for resource in resources {
-        let name = resource
-            .href
-            .rsplit('/')
-            .next()
-            .unwrap_or(&resource.href)
-            .to_owned();
-        match &resource.etag {
-            Some(etag) => {
-                etags.insert(name, etag.clone());
-            }
-            None => {
-                return Err(Error::MissingEntityTag { resource: name });
-            }
-        }
-    }
-    Ok(etags)
-}
-
-/// Looks up the live ETag of a planned object; an absent entry is an error,
-/// never a silent skip.
-fn live_etag(
-    etags: &std::collections::HashMap<String, EntityTag>,
-    name: &str,
-) -> Result<EntityTag, Error> {
-    etags
-        .get(name)
-        .cloned()
-        .ok_or_else(|| Error::MissingEntityTag {
-            resource: name.to_owned(),
-        })
 }
 
 fn managed_object(source_id: &str, event: &DesiredEvent, etag: EntityTag) -> ManagedObject {

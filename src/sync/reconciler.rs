@@ -6,27 +6,25 @@
 use std::collections::HashMap;
 
 use crate::{
-    error::Error, nextcloud::multistatus::Resource, state::ManagedObject,
+    calendar::parse_identity, error::Error, nextcloud::multistatus::Resource, state::ManagedObject,
     sync::managed_name::ManagedResourceName,
 };
 
-use super::planner::{DesiredEvent, PlannedDelete, SyncPlan};
+use super::planner::{DesiredEvent, PlannedDelete, StateObjectKey, SyncPlan};
 
 /// A remote (live) object merged with its SQLite metadata. Owned by the single
 /// mutable map that reconciliation consumes in one pass.
 struct RemoteObject {
     kind: String,
     object_id: String,
-    /// The iCalendar UID parsed from the live `calendar-data`.
-    uid: Option<String>,
-    /// Whether the live payload carries both ownership markers.
+    uid: String,
     owned: bool,
     /// The stored payload hash (SQLite), if a state row exists.
     state_hash: Option<String>,
     /// The stored ETag (SQLite), if a state row exists.
     state_etag: Option<crate::nextcloud::EntityTag>,
-    sequence: u32,
-    live_etag: Option<crate::nextcloud::EntityTag>,
+    sequence: Option<u32>,
+    live_etag: crate::nextcloud::EntityTag,
 }
 
 /// Reconciles the desired events against what is currently present.
@@ -35,7 +33,7 @@ struct RemoteObject {
 /// is the ownership key the service controls (`rm-{source_id}-*`). This avoids any
 /// dependence on the absolute DAV href, which varies per deployment.
 ///
-/// * `current` — objects observed in the calendar (`PROPFIND Depth 1`); only names
+/// * `current` — objects observed in the calendar (`calendar-query REPORT`); only names
 ///   that parse as this source's canonical managed names are considered.
 /// * `state` — reliable rows from SQLite.
 ///
@@ -71,20 +69,38 @@ pub fn reconcile(
         let Ok(managed) = ManagedResourceName::parse(source_id, name) else {
             continue;
         };
-        let payload = resource.calendar_data.as_deref().unwrap_or_default();
-        remote.insert(
-            name.to_owned(),
-            RemoteObject {
-                kind: managed.kind().as_str().to_owned(),
-                object_id: managed.object_id().to_owned(),
-                uid: parse_uid(payload),
-                owned: is_owned_payload(payload, source_id),
-                state_hash: None,
-                state_etag: None,
-                sequence: 0,
-                live_etag: resource.etag.clone(),
-            },
-        );
+        let identity = parse_identity(resource.calendar_data.as_deref().unwrap_or_default())
+            .map_err(Error::CalendarPayload)?;
+        let expected_uid = managed.uid();
+        let owned = identity.uid.as_deref() == Some(expected_uid.as_str())
+            && identity.owner.as_deref() == Some("redmine-nextcloud-sync")
+            && identity.source_id.as_deref() == Some(source_id);
+        let live_etag = resource
+            .etag
+            .clone()
+            .ok_or_else(|| Error::MissingEntityTag {
+                resource: name.to_owned(),
+            })?;
+        if remote
+            .insert(
+                name.to_owned(),
+                RemoteObject {
+                    kind: managed.kind().as_str().to_owned(),
+                    object_id: managed.object_id().to_owned(),
+                    uid: expected_uid,
+                    owned,
+                    state_hash: None,
+                    state_etag: None,
+                    sequence: identity.sequence,
+                    live_etag,
+                },
+            )
+            .is_some()
+        {
+            return Err(Error::CalDavProtocol(format!(
+                "duplicate resource in calendar-query response: {name}"
+            )));
+        }
     }
 
     let mut plan = SyncPlan::default();
@@ -97,12 +113,10 @@ pub fn reconcile(
         if let Some(entry) = remote.get_mut(name) {
             entry.state_hash = Some(row.payload_hash.clone());
             entry.state_etag.clone_from(&row.etag);
-            entry.sequence = row.sequence;
         } else {
-            plan.orphaned_state.push(PlannedDelete {
+            plan.orphaned_state.push(StateObjectKey {
                 kind: row.object_kind.clone(),
                 object_id: row.object_id.clone(),
-                name: name.to_owned(),
             });
         }
     }
@@ -117,9 +131,7 @@ pub fn reconcile(
             Some(remote_object) => {
                 // Ownership must be provable from the live object: canonical
                 // name + expected UID + both ownership markers.
-                let owned =
-                    remote_object.uid.as_deref() == Some(event.uid.as_str()) && remote_object.owned;
-                if !owned {
+                if !remote_object.owned || remote_object.uid != event.uid {
                     return Err(Error::OwnershipConflict {
                         name: event.name.clone(),
                     });
@@ -129,12 +141,18 @@ pub fn reconcile(
                     .as_deref()
                     .is_some_and(|stored| *stored == event.payload_hash);
                 // No reliable state row: the object is re-adopted (update).
-                let etag_matches = match (&remote_object.live_etag, &remote_object.state_etag) {
-                    (Some(live), Some(stored)) => live == stored,
-                    _ => false,
-                };
+                let etag_matches = remote_object
+                    .state_etag
+                    .as_ref()
+                    .is_some_and(|stored| *stored == remote_object.live_etag);
                 if !(hash_matches && etag_matches) {
-                    event.sequence = remote_object.sequence.saturating_add(1);
+                    event.sequence = remote_object
+                        .sequence
+                        .ok_or_else(|| {
+                            Error::CalendarPayload(format!("{} has no SEQUENCE", event.name))
+                        })?
+                        .saturating_add(1);
+                    event.etag = Some(remote_object.live_etag);
                     render_desired(&mut event, dtstamp)?;
                     plan.updates.push(event);
                 }
@@ -144,10 +162,15 @@ pub fn reconcile(
 
     // Whatever remains in the map is stale: live objects that are no longer desired.
     for (name, remote_object) in remote {
+        if !remote_object.owned {
+            return Err(Error::OwnershipConflict { name });
+        }
         plan.deletes.push(PlannedDelete {
             kind: remote_object.kind,
             object_id: remote_object.object_id,
             name,
+            uid: remote_object.uid,
+            etag: remote_object.live_etag,
         });
     }
 
@@ -173,27 +196,6 @@ fn render_desired(
 /// Extracts the trailing file name from a DAV href.
 fn resource_name_from_href(href: &str) -> &str {
     href.rsplit('/').next().unwrap_or(href)
-}
-
-/// Returns `true` when the payload carries both ownership markers this service
-/// writes (`X-SYNC-OWNER` and `X-REDMINE-SOURCE-ID`).
-fn is_owned_payload(payload: &str, source_id: &str) -> bool {
-    let has_owner = payload
-        .lines()
-        .any(|line| line.trim_end() == "X-SYNC-OWNER:redmine-nextcloud-sync");
-    let source_marker = format!("X-REDMINE-SOURCE-ID:{source_id}");
-    let has_source = payload.lines().any(|line| line.trim_end() == source_marker);
-    has_owner && has_source
-}
-
-/// Extracts the `UID:` value from an iCalendar payload.
-fn parse_uid(payload: &str) -> Option<String> {
-    payload
-        .lines()
-        .find_map(|line| line.strip_prefix("UID:"))
-        .map(str::trim_end)
-        .filter(|uid| !uid.is_empty())
-        .map(str::to_owned)
 }
 
 #[cfg(test)]
@@ -463,7 +465,7 @@ mod tests {
     /// A payload carrying the service's UID and both ownership markers.
     fn owned_payload(uid: &str) -> String {
         format!(
-            "BEGIN:VCALENDAR\r\nUID:{uid}\r\nX-SYNC-OWNER:redmine-nextcloud-sync\r\nX-REDMINE-SOURCE-ID:{SOURCE}\r\nEND:VCALENDAR"
+            "BEGIN:VCALENDAR\r\nUID:{uid}\r\nSEQUENCE:1\r\nX-SYNC-OWNER:redmine-nextcloud-sync\r\nX-REDMINE-SOURCE-ID:{SOURCE}\r\nEND:VCALENDAR"
         )
     }
 
@@ -503,6 +505,20 @@ mod tests {
             matches!(result, Err(Error::OwnershipConflict { .. })),
             "expected OwnershipConflict, got {result:?}"
         );
+    }
+
+    #[test]
+    fn stale_object_with_wrong_uid_is_not_deleted() {
+        let current = vec![Resource {
+            href: "/remote.php/dav/calendars/x/team/rm-alt-orchestra-issue-381.ics".into(),
+            etag: test_etag("live"),
+            content_type: None,
+            calendar_data: Some(owned_payload(&format!(
+                "rm-{SOURCE}-issue-999@redmine-nextcloud-sync"
+            ))),
+        }];
+        let result = reconcile(SOURCE, vec![], &current, &[], test_dtstamp());
+        assert!(matches!(result, Err(Error::OwnershipConflict { .. })));
     }
 
     #[test]

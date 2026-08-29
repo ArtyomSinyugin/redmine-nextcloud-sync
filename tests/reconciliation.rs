@@ -19,9 +19,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const SOURCE: &str = "alt-orchestra";
 
-use support::{
-    caldav_client as client, colors, issue as support_issue, listing_response, owned_payload, team,
-};
+use support::{caldav_client as client, colors, issue as support_issue, listing_response, team};
 
 fn issue(id: u64, assignee: u64, due_day: u32) -> Issue {
     support_issue(id, Some(assignee), Some(due_day))
@@ -47,17 +45,6 @@ async fn mount_listing(server: &MockServer, names: &[&str]) {
     Mock::given(method("REPORT"))
         .and(header("Depth", "1"))
         .respond_with(listing_response(names))
-        .mount(server)
-        .await;
-}
-
-/// Mounts a GET that returns the owned body of one resource (ownership check).
-async fn mount_owned_get(server: &MockServer, name: &str) {
-    Mock::given(method("GET"))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .set_body_string(owned_payload(name.trim_end_matches(".ics"))),
-        )
         .mount(server)
         .await;
 }
@@ -113,12 +100,7 @@ async fn created_object_is_idempotent_and_restored_when_missing() {
             ],
         )
         .await;
-        // Neither object has a confirming SQLite row in this scenario (state
-        // loss), so each is re-adopted from the live calendar after ownership
-        // verification against the live payload.
-        mount_owned_get(&server, "rm-alt-orchestra-issue-381.ics").await;
-        mount_owned_get(&server, "rm-alt-orchestra-summary-17.ics").await;
-        // The re-adopted objects are written back with the desired payload.
+        // The REPORT body proves ownership, so re-adoption needs no GET.
         Mock::given(method("PUT"))
             .respond_with(ResponseTemplate::new(204).insert_header("ETag", "\"re-adopted\""))
             .expect(2)
@@ -135,6 +117,28 @@ async fn created_object_is_idempotent_and_restored_when_missing() {
         assert_eq!(outcome.created, 0, "no creates on second run");
         assert_eq!(outcome.updated, 2, "unconfirmed objects are re-adopted");
         assert_eq!(outcome.deleted, 0, "no deletes when content unchanged");
+        let requests = server.received_requests().await.expect("request log");
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|r| r.method.as_str() == "REPORT")
+                .count(),
+            1
+        );
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|r| r.method.as_str() == "PUT")
+                .count(),
+            2
+        );
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|r| r.method.as_str() == "GET")
+                .count(),
+            0
+        );
     }
 
     // The task was manually removed from Nextcloud while SQLite still has it.
@@ -202,15 +206,13 @@ async fn closed_issue_is_deleted_and_state_row_removed() {
             ],
         )
         .await;
-        mount_owned_get(&server, "rm-alt-orchestra-issue-381.ics").await;
-        mount_owned_get(&server, "rm-alt-orchestra-summary-17.ics").await;
         Mock::given(method("DELETE"))
             .respond_with(ResponseTemplate::new(204))
             .expect(1) // the task event
             .mount(&server)
             .await;
         Mock::given(method("PUT"))
-            .and(body_string_contains("SEQUENCE:1\r\n"))
+            .and(body_string_contains("SEQUENCE:2\r\n"))
             .respond_with(ResponseTemplate::new(204).insert_header("ETag", "\"updated\""))
             .expect(1) // the summary (level changed low -> free)
             .mount(&server)
@@ -225,6 +227,28 @@ async fn closed_issue_is_deleted_and_state_row_removed() {
         );
         // The free summary differs from the calendar stub -> re-adopted.
         assert_eq!(outcome.updated, 1);
+        let requests = server.received_requests().await.expect("request log");
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|r| r.method.as_str() == "REPORT")
+                .count(),
+            1
+        );
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|r| r.method.as_str() == "DELETE")
+                .count(),
+            1
+        );
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|r| r.method.as_str() == "GET")
+                .count(),
+            0
+        );
     }
 
     // The task row must be gone from SQLite.
@@ -312,8 +336,6 @@ async fn crash_between_put_and_state_is_recovered_by_next_cycle() {
             ],
         )
         .await;
-        mount_owned_get(&server, "rm-alt-orchestra-issue-381.ics").await;
-        mount_owned_get(&server, "rm-alt-orchestra-summary-17.ics").await;
         Mock::given(method("PUT"))
             .respond_with(ResponseTemplate::new(204).insert_header("ETag", "\"recovered\""))
             .expect(2)
