@@ -1,0 +1,26 @@
+apiVersion: v2
+name: redmine-nextcloud-sync
+description: One-way Redmine WIP workload synchronization to a Nextcloud calendar
+type: application
+
+# Chart version tracks the chart layout/API; appVersion tracks the Rust
+# application (Cargo.toml). They do not have to match.
+version: 0.2.0
+appVersion: "0.1.0"
+
+kubeVersion: ">=1.25.0-0"
+
+home: https://github.com/ArtyomSinyugin/redmine-nextcloud-sync
+
+sources:
+  - https://github.com/ArtyomSinyugin/redmine-nextcloud-sync
+
+keywords:
+  - redmine
+  - nextcloud
+  - caldav
+  - synchronization
+  - workload
+
+maintainers:
+  - name: Artyom Sinyugin
