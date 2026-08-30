@@ -82,6 +82,14 @@ persistence:
 рекомендуется `ReadWriteOncePod` для более строгого single-pod enforcement;
 application file lock остаётся последним уровнем защиты.
 
+Созданный чартом PVC по умолчанию имеет `helm.sh/resource-policy: keep` и
+переживает `helm uninstall`. Для повторной установки укажите его имя в
+`persistence.existingClaim` (или используйте то же имя release). При
+`persistence.keep=false` PVC управляется Helm и может быть удалён вместе с
+release. `storageClass: ""` использует default StorageClass,
+`storageClass: "-"` записывает `storageClassName: ""` и отключает dynamic
+provisioning.
+
 ## Image pinning
 
 По умолчанию берётся `repository:tag`, где пустой `tag` падает на
@@ -138,9 +146,8 @@ kubectl rollout restart deployment/<fullname>
 
 ## Uninstall/recovery
 
-- `helm uninstall` удаляет Deployment/Service/ConfigMap, но **не** PVC, если
-  он создан чартом без явного удаления — state.sqlite сохранится для
-  повторной установки.
+- При `persistence.keep=true` `helm uninstall` оставляет созданный чартом PVC;
+  при `keep=false` он может быть удалён.
 - SQLite — кэш метаданных; источник истины о существовании объектов — живой
   CalDAV listing. При потере `state.sqlite` reconciliation восстанавливает
   управляемый набор из календаря, чужие события не повреждаются.

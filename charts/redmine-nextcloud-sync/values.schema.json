@@ -121,10 +121,10 @@
     "persistence": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["enabled"],
+      "required": ["keep"],
       "properties": {
-        "enabled": { "type": "boolean" },
         "existingClaim": { "type": "string" },
+        "keep": { "type": "boolean" },
         "size": { "type": "string" },
         "storageClass": { "type": "string" },
         "accessModes": {

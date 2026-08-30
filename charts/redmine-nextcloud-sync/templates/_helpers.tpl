@@ -78,9 +78,6 @@ Domain invariants JSON Schema cannot express. Fail fast at template time.
 {{- if and .Values.tls.ca.configMapName .Values.tls.ca.secretName -}}
 {{- fail "tls.ca.configMapName and tls.ca.secretName are mutually exclusive" -}}
 {{- end -}}
-{{- if and (not .Values.persistence.enabled) .Values.persistence.existingClaim -}}
-{{- fail "persistence.existingClaim requires persistence.enabled=true" -}}
-{{- end -}}
 {{- if and .Values.metrics.serviceMonitor.enabled (not .Values.service.enabled) -}}
 {{- fail "metrics.serviceMonitor.enabled requires service.enabled=true" -}}
 {{- end -}}

@@ -74,6 +74,8 @@ check minimal "automountServiceAccountToken: false"
 check minimal "fsGroup: 65532"
 check minimal 'listen_address = "0.0.0.0:9187"'
 check minimal 'shutdown_timeout_seconds = 45'
+check minimal "kind: PersistentVolumeClaim"
+check minimal "helm.sh/resource-policy: keep"
 
 expect_ok existing-pvc -f "$CHART_DIR/ci/existing-pvc-values.yaml"
 if grep -qF "kind: PersistentVolumeClaim" "$WORK/render-existing-pvc.yaml"; then
@@ -92,7 +94,19 @@ check servicemonitor "scrapeTimeout: 10s"
 
 expect_ok storageclass -f "$CHART_DIR/ci/minimal-values.yaml" \
   --set persistence.storageClass=fast
-check storageclass "storageClassName: fast"
+check storageclass 'storageClassName: "fast"'
+
+expect_ok no-dynamic-storage -f "$CHART_DIR/ci/minimal-values.yaml" \
+  --set persistence.storageClass=-
+check no-dynamic-storage 'storageClassName: ""'
+
+expect_ok pvc-no-keep -f "$CHART_DIR/ci/minimal-values.yaml" \
+  --set persistence.keep=false
+if grep -qF "helm.sh/resource-policy: keep" "$WORK/render-pvc-no-keep.yaml"; then
+  echo "FAIL    pvc-no-keep must not retain the PVC"; fail=1
+else
+  echo "ok      pvc-no-keep has no retention annotation"
+fi
 
 expect_ok ca-configmap -f "$CHART_DIR/ci/minimal-values.yaml" \
   --set tls.ca.configMapName=company-ca

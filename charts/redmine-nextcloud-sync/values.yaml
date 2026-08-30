@@ -68,9 +68,11 @@ tls:
     key: ca.crt
 
 persistence:
-  enabled: true
   existingClaim: ""      # set to use a pre-created PVC instead of the chart one
+  # Keep a chart-created PVC after helm uninstall. Reuse it via existingClaim.
+  keep: true
   size: 1Gi
+  # "" = cluster default; "-" = disable dynamic provisioning.
   storageClass: ""
   accessModes:
     - ReadWriteOnce
