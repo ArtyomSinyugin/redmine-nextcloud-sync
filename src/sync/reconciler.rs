@@ -17,7 +17,7 @@ use crate::{
 
 use super::planner::{
     DesiredEvent, PlannedDelete, PlannedLegacyDelete, PlannedLegacyTruncate, PlannedUpdate,
-    RenderedEvent, StateObjectKey, SyncPlan,
+    StateObjectKey, SyncPlan, render_desired,
 };
 
 /// A remote (live) object merged with its SQLite metadata. Owned by the single
@@ -25,7 +25,7 @@ use super::planner::{
 struct RemoteObject {
     /// CalDAV resource file name (the ownership key).
     name: String,
-    kind: String,
+    kind: crate::sync::ManagedKind,
     object_id: String,
     uid: String,
     owned: bool,
@@ -112,7 +112,7 @@ pub fn reconcile(
                 name.to_owned(),
                 RemoteObject {
                     name: name.to_owned(),
-                    kind: managed.kind().as_str().to_owned(),
+                    kind: managed.kind(),
                     object_id: managed.object_id().to_owned(),
                     uid: expected_uid,
                     owned,
@@ -175,7 +175,7 @@ fn reconcile_desired(
     for event in desired {
         match remote.remove(event.name()) {
             None => {
-                plan.creates.push(render_desired(event, 0, dtstamp)?);
+                plan.creates.push(render_desired(&event, 0, dtstamp)?);
             }
             Some(remote_object) => {
                 // Ownership must be provable from the live object: canonical
@@ -199,7 +199,7 @@ fn reconcile_desired(
                         Error::CalendarPayload(format!("{} has no SEQUENCE", event.name()))
                     })?;
                     plan.updates.push(PlannedUpdate {
-                        event: render_desired(event, sequence.saturating_add(1), dtstamp)?,
+                        event: render_desired(&event, sequence.saturating_add(1), dtstamp)?,
                         etag: remote_object.live_etag,
                     });
                 }
@@ -222,23 +222,17 @@ fn classify_stale(
         if !object.owned {
             return Err(Error::OwnershipConflict { name });
         }
-        match crate::sync::ManagedKind::parse_kind(&object.kind) {
-            Some(crate::sync::ManagedKind::MemberDay) => {
+        match object.kind {
+            crate::sync::ManagedKind::MemberDay => {
                 plan.deletes.push(PlannedDelete {
-                    kind: object.kind,
+                    kind: object.kind.as_str().to_owned(),
                     object_id: object.object_id,
                     name,
                     uid: object.uid,
                     etag: object.live_etag,
                 });
             }
-            Some(_) => classify_legacy(object, today, timezone, dtstamp, plan)?,
-            None => {
-                return Err(Error::CalDavProtocol(format!(
-                    "unknown managed kind {kind:?} for resource {name}",
-                    kind = object.kind
-                )));
-            }
+            _ => classify_legacy(object, today, timezone, dtstamp, plan)?,
         }
     }
     Ok(())
@@ -269,7 +263,7 @@ fn classify_legacy(
     if dates.end_exclusive.is_some_and(|end| end <= today) {
         // Past-only legacy object: frozen forever, keep the calendar row.
         plan.orphaned_state.push(StateObjectKey {
-            kind: object.kind,
+            kind: object.kind.as_str().to_owned(),
             object_id: object.object_id,
         });
         return Ok(());
@@ -277,7 +271,7 @@ fn classify_legacy(
     if dates.start >= today {
         // Future-only legacy object: member-day rows cover it from today on.
         plan.legacy_deletes.push(PlannedLegacyDelete {
-            kind: object.kind,
+            kind: object.kind.as_str().to_owned(),
             object_id: object.object_id,
             name,
             uid: object.uid,
@@ -317,30 +311,11 @@ fn truncate_legacy(
     )
     .map_err(Error::CalendarPayload)?;
     Ok(PlannedLegacyTruncate {
-        kind: object.kind,
+        kind: object.kind.as_str().to_owned(),
         object_id: object.object_id,
         name,
         uid: object.uid,
         etag: object.live_etag,
-        ics,
-    })
-}
-
-/// Renders a desired event's ICS in place (lazy serialization: only objects
-/// that actually change are rendered).
-fn render_desired(
-    event: DesiredEvent,
-    sequence: u32,
-    dtstamp: chrono::DateTime<chrono::Utc>,
-) -> Result<RenderedEvent, Error> {
-    let ics = event
-        .spec
-        .render(dtstamp, sequence)
-        .map_err(|error| Error::CalendarPayload(format!("{}: {error}", event.name())))?
-        .ics;
-    Ok(RenderedEvent {
-        desired: event,
-        sequence,
         ics,
     })
 }

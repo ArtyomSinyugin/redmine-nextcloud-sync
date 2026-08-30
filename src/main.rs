@@ -123,7 +123,6 @@ struct Application {
     team: Vec<redmine_nextcloud_sync::domain::TeamMember>,
     colors: redmine_nextcloud_sync::calendar::ColorPalette,
     timezone: chrono_tz::Tz,
-    request_timeout_seconds: u64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -163,7 +162,6 @@ impl Application {
             team: config.team_members(),
             colors: config.color_palette(),
             timezone: config.service.timezone,
-            request_timeout_seconds: config.service.request_timeout_seconds,
         })
     }
 }
@@ -204,7 +202,6 @@ async fn sync_once(app: &Application, dry_run: bool) -> Result<()> {
         colors: &app.colors,
         dtstamp,
         clock: &redmine_nextcloud_sync::sync::SystemClock,
-        request_timeout_seconds: app.request_timeout_seconds,
     };
 
     let (outcome, _plan) = match &app.state {

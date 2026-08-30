@@ -21,9 +21,9 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 const SOURCE: &str = "alt-orchestra";
 
 use support::{
-    OwnedRunParams, SteppingClock, caldav_client as client, colors, dated_issue,
+    FrozenClock, OwnedRunParams, SteppingClock, caldav_client as client, colors, dated_issue,
     issue as support_issue, issue_with_status as support_issue_with_status, listing_response,
-    listing_response_with_payloads, system_clock, team,
+    listing_response_with_payloads, system_clock, team, unfold_ics,
 };
 
 fn issue(id: u64, assignee: u64, due_offset_days: i64) -> Issue {
@@ -76,26 +76,10 @@ fn params_with_statuses(issues: Vec<Issue>, in_progress_status_ids: &[u64]) -> O
             .single()
             .expect("ts"),
         clock: system_clock(),
-        request_timeout_seconds: 20,
     }
 }
 
 /// Reassembles RFC 5545 folded lines so content assertions survive folding.
-fn unfold(ics: &str) -> String {
-    let mut logical = String::new();
-    for line in ics.lines() {
-        if line.starts_with([' ', '\t']) && !logical.is_empty() {
-            logical.push_str(&line[1..]);
-        } else {
-            if !logical.is_empty() {
-                logical.push('\n');
-            }
-            logical.push_str(line);
-        }
-    }
-    logical
-}
-
 async fn mount_listing(server: &MockServer, names: &[&str]) {
     Mock::given(method("REPORT"))
         .and(header("Depth", "1"))
@@ -1068,15 +1052,13 @@ async fn rolling_window_does_not_touch_yesterday() {
 
     // Cycle 2 on `today + 1`: the listing replays day-one's rows (yesterday is
     // now a frozen past row) plus nothing for the new last day. The clock must
-    // read as the new local date, so it starts there and steps forward.
+    // read as the new local date for every guard check of this cycle, so it is
+    // frozen at noon on that date.
     let tomorrow = Utc::now().date_naive() + chrono::Duration::days(1);
     let mut day_two = params(vec![status_issue(381, 17, 3, "В работе", Some(2))]);
     day_two.today = tomorrow;
     day_two.issues[0].due_date = Some(tomorrow + chrono::Duration::days(2));
-    day_two.clock = Box::new(SteppingClock::new(
-        utc_at(1, 12),
-        chrono::Duration::seconds(1),
-    ));
+    day_two.clock = Box::new(FrozenClock::new(utc_at(1, 12)));
     let server = MockServer::start().await;
     mount_listing_of_rendered(&server, &day_one).await;
     Mock::given(method("PUT"))
@@ -1205,13 +1187,10 @@ async fn midnight_rollover_blocks_all_writes() {
     let state_path = dir.path().join("state.sqlite3");
     let state = StateRepository::open(&state_path).expect("state must open");
 
-    // The clock starts at 23:00 today and steps +2 hours per read, so the
+    // The clock starts at 23:00 today and steps a full day per read, so the
     // guard reads (plan build -> pre-apply -> per-request) cross midnight.
     let mut params = params(vec![issue(381, 17, 1)]);
-    params.clock = Box::new(SteppingClock::new(
-        utc_at(0, 23),
-        chrono::Duration::hours(2),
-    ));
+    params.clock = Box::new(SteppingClock::new(utc_at(0, 23)));
 
     let server = MockServer::start().await;
     mount_listing(&server, &[]).await;
@@ -1240,45 +1219,6 @@ async fn midnight_rollover_blocks_all_writes() {
         .query_row("SELECT count(*) FROM sync_runs", [], |row| row.get(0))
         .expect("count runs");
     assert_eq!(runs, 0);
-}
-
-/// §81 (mutation deadline): the plan is ready after `next midnight -
-/// (request_timeout + 5s)`: nothing is applied, the next cycle retries.
-#[tokio::test]
-async fn mutation_deadline_blocks_all_writes() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let state_path = dir.path().join("state.sqlite3");
-    let state = StateRepository::open(&state_path).expect("state must open");
-
-    // The clock starts 20s before the deadline and steps +10s per read: the
-    // pre-apply guard reads at/after the deadline while the date is still today.
-    let mut params = params(vec![issue(381, 17, 1)]);
-    let deadline = utc_at(1, 0) - chrono::Duration::seconds(25);
-    params.clock = Box::new(SteppingClock::new(
-        deadline - chrono::Duration::seconds(20),
-        chrono::Duration::seconds(10),
-    ));
-
-    let server = MockServer::start().await;
-    mount_listing(&server, &[]).await;
-
-    let result = run_sync_once(&params.borrow(), &client(&server.uri()), &state).await;
-    let error = result.expect_err("deadline must abort the cycle");
-    assert!(
-        matches!(
-            error,
-            redmine_nextcloud_sync::error::Error::CalendarDateRolledOver { .. }
-        ),
-        "expected CalendarDateRolledOver (deadline), got {error:?}"
-    );
-
-    let requests = server.received_requests().await.expect("request log");
-    assert!(
-        !requests
-            .iter()
-            .any(|r| r.method.as_str() == "PUT" || r.method.as_str() == "DELETE"),
-        "no writes after the mutation deadline"
-    );
 }
 
 /// §92: three members, issues A–F, a five-day window -> exactly three rows per
@@ -1354,7 +1294,7 @@ async fn end_to_end_three_members_five_days() {
             .iter()
             .find(|body| body.contains(&format!("member-day-17-{stamp}")))
             .expect("row exists");
-        let unfolded = unfold(row);
+        let unfolded = unfold_ics(row);
         if day_index <= 1 {
             assert!(
                 unfolded.contains("Задач в работе: 2"),
@@ -1377,7 +1317,7 @@ async fn end_to_end_three_members_five_days() {
             .iter()
             .find(|body| body.contains(&format!("member-day-38-{stamp}")))
             .expect("row exists");
-        let unfolded = unfold(row);
+        let unfolded = unfold_ics(row);
         if day_index <= 2 {
             assert!(
                 unfolded.contains("Задач в работе: 1"),

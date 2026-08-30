@@ -30,9 +30,8 @@ pub struct OwnedRunParams {
     pub timezone: chrono_tz::Tz,
     pub colors: ColorPalette,
     pub dtstamp: chrono::DateTime<Utc>,
-    /// The wall clock behind the midnight guard and mutation deadline.
+    /// The wall clock behind the midnight guard.
     pub clock: Box<dyn Clock + Send + Sync>,
-    pub request_timeout_seconds: u64,
 }
 
 impl OwnedRunParams {
@@ -50,26 +49,44 @@ impl OwnedRunParams {
             colors: &self.colors,
             dtstamp: self.dtstamp,
             clock: self.clock.as_ref(),
-            request_timeout_seconds: self.request_timeout_seconds,
         }
     }
 }
 
-/// A deterministic test clock: starts at `now` and advances by the configured
-/// step on every `now()` call, so tests can pin "plan built at T, apply at T+step".
+/// A frozen test clock: always returns the same instant, so every midnight-
+/// guard check of a cycle sees the same local date.
+#[derive(Debug)]
+pub struct FrozenClock {
+    now: chrono::DateTime<Utc>,
+}
+
+impl FrozenClock {
+    /// Creates a clock fixed at `now`.
+    #[must_use]
+    pub fn new(now: chrono::DateTime<Utc>) -> Self {
+        Self { now }
+    }
+}
+
+impl Clock for FrozenClock {
+    fn now(&self) -> chrono::DateTime<Utc> {
+        self.now
+    }
+}
+
+/// A stepping test clock: starts at `now` and advances one day per read, so
+/// tests can pin "plan built at T, apply after the date has rolled over".
 #[derive(Debug)]
 pub struct SteppingClock {
     now: std::sync::Mutex<chrono::DateTime<Utc>>,
-    step: chrono::Duration,
 }
 
 impl SteppingClock {
-    /// Creates a clock starting at `now` that advances by `step` per read.
+    /// Creates a clock starting at `now` that advances one day per read.
     #[must_use]
-    pub fn new(now: chrono::DateTime<Utc>, step: chrono::Duration) -> Self {
+    pub fn new(now: chrono::DateTime<Utc>) -> Self {
         Self {
             now: std::sync::Mutex::new(now),
-            step,
         }
     }
 }
@@ -77,13 +94,29 @@ impl SteppingClock {
 impl Clock for SteppingClock {
     fn now(&self) -> chrono::DateTime<Utc> {
         let mut current = self.now.lock().expect("clock is not poisoned");
-        *current += self.step;
+        *current += chrono::Duration::days(1);
         *current
     }
 }
 
+/// Reassembles RFC 5545 folded lines so content assertions survive folding.
+pub fn unfold_ics(ics: &str) -> String {
+    let mut logical = String::new();
+    for line in ics.lines() {
+        if line.starts_with([' ', '\t']) && !logical.is_empty() {
+            logical.push_str(&line[1..]);
+        } else {
+            if !logical.is_empty() {
+                logical.push('\n');
+            }
+            logical.push_str(line);
+        }
+    }
+    logical
+}
+
 /// The default test clock: frozen at the real current time (the midnight guard
-/// and mutation deadline therefore pass for a `today` taken from it).
+/// therefore passes for a `today` taken from it).
 pub fn system_clock() -> Box<dyn Clock + Send + Sync> {
     Box::new(redmine_nextcloud_sync::sync::SystemClock)
 }

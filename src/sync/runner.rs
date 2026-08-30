@@ -3,7 +3,7 @@
 
 //! Orchestrates a single full synchronization cycle.
 
-use chrono::{DateTime, TimeZone, Utc};
+use chrono::{DateTime, Utc};
 use futures_util::{StreamExt, stream};
 use uuid::Uuid;
 
@@ -15,10 +15,7 @@ use crate::{
     state::{ManagedObject, RunCounters, RunRecord, StateRepository},
 };
 
-/// The wall clock used for the midnight guard and the mutation deadline.
-///
-/// The bound is required so a [`Clock`] can cross `tokio::spawn` task
-/// boundaries (the daemon's poll loop).
+/// The wall clock used for the midnight guard.
 pub trait Clock: Send + Sync {
     /// The current UTC time.
     fn now(&self) -> DateTime<Utc>;
@@ -72,11 +69,9 @@ pub struct RunParams<'a> {
     pub colors: &'a ColorPalette,
     /// The timestamp used for `DTSTAMP`/`LAST-MODIFIED` in built events.
     pub dtstamp: DateTime<Utc>,
-    /// Wall clock behind the midnight guard and mutation deadline (injectable
-    /// in tests; production uses [`SystemClock`]).
+    /// Wall clock behind the midnight guard (injectable in tests;
+    /// production uses [`SystemClock`]).
     pub clock: &'a dyn Clock,
-    /// The configured per-request timeout; part of the mutation-deadline margin.
-    pub request_timeout_seconds: u64,
 }
 
 /// Runs one complete reconciliation cycle against the live calendar and SQLite.
@@ -94,8 +89,9 @@ pub async fn run_sync_once(
 ) -> Result<SyncOutcome, Error> {
     let state_rows = state.list_managed(params.source_id)?;
     let (plan, projection) = build_plan(params, caldav, &state_rows).await?;
+    // The midnight guard is re-checked here, right before any write starts,
+    // and again per request in `assert_date_guard`.
     ensure_same_local_date(params)?;
-    ensure_mutation_deadline(params)?;
     apply_plan(ApplyPlan {
         params,
         caldav,
@@ -108,20 +104,6 @@ pub async fn run_sync_once(
         )),
     })
     .await
-}
-
-/// Computes a complete synchronization plan without writing CalDAV or SQLite.
-///
-/// # Errors
-///
-/// Propagates CalDAV and calendar errors. `state_rows` may be empty when the
-/// state database does not exist.
-pub async fn build_plan_only(
-    params: &RunParams<'_>,
-    caldav: &CalDavClient,
-    state_rows: &[ManagedObject],
-) -> Result<(super::planner::SyncPlan, crate::domain::MemberDayProjection), Error> {
-    build_plan(params, caldav, state_rows).await
 }
 
 /// Computes a complete synchronization plan without writing CalDAV or SQLite.
@@ -213,33 +195,6 @@ fn ensure_same_local_date(params: &RunParams<'_>) -> Result<(), Error> {
         return Err(Error::CalendarDateRolledOver {
             expected: params.today.format("%Y-%m-%d").to_string(),
             actual: actual.format("%Y-%m-%d").to_string(),
-        });
-    }
-    Ok(())
-}
-
-/// Refuses to start applying the plan when the local date would roll over
-/// before every in-flight mutation could finish (mutation deadline):
-/// `next local midnight - (request_timeout + 5s)`. A slow cycle must never
-/// begin writing objects dated for a day that is about to pass.
-fn ensure_mutation_deadline(params: &RunParams<'_>) -> Result<(), Error> {
-    let now = params.clock.now();
-    let local_now = now.with_timezone(&params.timezone);
-    let next_midnight = (local_now.date_naive() + chrono::Duration::days(1))
-        .and_hms_opt(0, 0, 0)
-        .and_then(|midnight| params.timezone.from_local_datetime(&midnight).single());
-    let Some(deadline) = next_midnight.map(|midnight| {
-        midnight
-            - chrono::Duration::seconds(
-                i64::try_from(params.request_timeout_seconds).unwrap_or(i64::MAX / 2) + 5,
-            )
-    }) else {
-        return Ok(());
-    };
-    if now >= deadline {
-        return Err(Error::CalendarDateRolledOver {
-            expected: params.today.format("%Y-%m-%d").to_string(),
-            actual: format!("mutation deadline {deadline} reached; waiting for the next cycle"),
         });
     }
     Ok(())
