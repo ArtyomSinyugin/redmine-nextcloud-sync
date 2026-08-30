@@ -28,6 +28,8 @@ config:
   requestTimeoutSeconds: 20
   shutdownTimeoutSeconds: 45
   maxParallelRequests: 4
+  # Number of future days (beyond today) rendered as mutable member-day rows.
+  calendarDaysAhead: 30
   # Allows http:// URLs for Redmine/Nextcloud. Never enable in production.
   developmentAllowHttp: false
 

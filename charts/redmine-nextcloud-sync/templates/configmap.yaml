@@ -16,6 +16,7 @@ data:
     request_timeout_seconds = {{ .Values.config.requestTimeoutSeconds }}
     shutdown_timeout_seconds = {{ .Values.config.shutdownTimeoutSeconds }}
     max_parallel_requests = {{ .Values.config.maxParallelRequests }}
+    calendar_days_ahead = {{ .Values.config.calendarDaysAhead }}
     state_path = "/var/lib/redmine-nextcloud-sync/state.sqlite3"
     listen_address = "0.0.0.0:{{ .Values.http.port }}"
     development_allow_http = {{ .Values.config.developmentAllowHttp }}

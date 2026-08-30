@@ -74,6 +74,7 @@ check minimal "automountServiceAccountToken: false"
 check minimal "fsGroup: 65532"
 check minimal 'listen_address = "0.0.0.0:9187"'
 check minimal 'shutdown_timeout_seconds = 45'
+check minimal "calendar_days_ahead = 30"
 check minimal "kind: PersistentVolumeClaim"
 check minimal "helm.sh/resource-policy: keep"
 check minimal "type: ClusterIP"
@@ -134,6 +135,10 @@ check sa-create "kind: ServiceAccount"
 expect_ok member-disabled -f "$CHART_DIR/ci/minimal-values.yaml" \
   --set teamMembers[0].enabled=false
 check member-disabled "enabled = false"
+
+expect_ok horizon -f "$CHART_DIR/ci/minimal-values.yaml" \
+  --set config.calendarDaysAhead=7
+check horizon "calendar_days_ahead = 7"
 
 expect_ok dev-http -f "$CHART_DIR/ci/minimal-values.yaml" \
   --set config.developmentAllowHttp=true \
@@ -196,6 +201,12 @@ expect_fail empty-secret "secrets.existingSecret is required" \
 
 expect_fail bad-digest "sha256" \
   -f "$CHART_DIR/ci/minimal-values.yaml" --set image.digest=sha256:abc
+
+expect_fail horizon-negative "minimum" \
+  -f "$CHART_DIR/ci/minimal-values.yaml" --set config.calendarDaysAhead=-1
+
+expect_fail horizon-too-large "maximum" \
+  -f "$CHART_DIR/ci/minimal-values.yaml" --set config.calendarDaysAhead=367
 
 expect_fail parallel-zero "minimum" \
   -f "$CHART_DIR/ci/minimal-values.yaml" --set config.maxParallelRequests=0

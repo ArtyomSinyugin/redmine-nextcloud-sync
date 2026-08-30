@@ -42,6 +42,7 @@
         "requestTimeoutSeconds": { "type": "integer", "minimum": 1 },
         "shutdownTimeoutSeconds": { "type": "integer", "minimum": 1 },
         "maxParallelRequests": { "type": "integer", "minimum": 1 },
+        "calendarDaysAhead": { "type": "integer", "minimum": 0, "maximum": 366 },
         "developmentAllowHttp": { "type": "boolean" }
       }
     },
