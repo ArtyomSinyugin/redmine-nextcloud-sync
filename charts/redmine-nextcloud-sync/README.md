@@ -48,6 +48,15 @@ kubectl create secret generic redmine-nextcloud-sync \
 Имена ключей настраиваются через `secrets.redmineApiKeyKey` и
 `secrets.nextcloudAppPasswordKey`. Реальные значения не хранить в репозитории.
 
+## Redmine status ids
+
+`redmine.inProgressStatusIds` — статусы, влияющие на WIP/загрузку и
+просрочку (обязательный непустой список). `redmine.additionalCalendarStatusIds`
+— дополнительные статусы, отображаемые в календаре, но исключённые из WIP,
+загрузки и просрочки. ID берутся из вывода
+`redmine-nextcloud-sync list-redmine-statuses`. Дубликаты внутри списка и
+пересечение двух списков отклоняются при `helm lint`/`helm template`.
+
 ## Minimal values
 
 См. `ci/minimal-values.yaml` — минимальный набор, успешно рендерящийся

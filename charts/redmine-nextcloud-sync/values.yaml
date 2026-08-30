@@ -35,6 +35,9 @@ redmine:
   baseUrl: ""            # e.g. https://redmine.example.test/redmine
   projectIds: []         # empty = all projects visible to the integration user
   inProgressStatusIds: [3]
+  # Displayed in Nextcloud but excluded from WIP and overdue calculations.
+  # Fill with numeric IDs returned by list-redmine-statuses.
+  additionalCalendarStatusIds: []
 
 nextcloud:
   calendarUrl: ""        # exact CalDAV URL, e.g. https://cloud.example.test/remote.php/dav/calendars/redmine-sync/team/

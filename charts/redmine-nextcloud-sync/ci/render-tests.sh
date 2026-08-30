@@ -69,7 +69,7 @@ echo "== level 2: positive render matrix =="
 expect_ok minimal -f "$CHART_DIR/ci/minimal-values.yaml"
 check minimal "replicas: 1"
 check minimal "type: Recreate"
-check minimal 'image: "registry.altlinux.org/alt/redmine-nextcloud-sync:0.1.0"'
+check minimal 'image: "registry.altlinux.org/alt/redmine-nextcloud-sync:0.2.0"'
 check minimal "automountServiceAccountToken: false"
 check minimal "fsGroup: 65532"
 check minimal 'listen_address = "0.0.0.0:9187"'
@@ -139,6 +139,24 @@ expect_ok dev-http -f "$CHART_DIR/ci/minimal-values.yaml" \
   --set config.developmentAllowHttp=true \
   --set redmine.baseUrl=http://redmine.example.test
 
+# additional_calendar_status_ids: rendered TOML, not just the YAML key.
+check minimal 'additional_calendar_status_ids = []'
+
+cat >"$WORK/add-statuses-empty.values.yaml" <<'EMPTY'
+redmine: { baseUrl: "https://r.example.test", additionalCalendarStatusIds: [] }
+nextcloud: { calendarUrl: "https://c.example.test/dav/" }
+secrets: { existingSecret: s }
+EMPTY
+expect_ok add-statuses-empty -f "$WORK/add-statuses-empty.values.yaml"
+check add-statuses-empty 'additional_calendar_status_ids = []'
+
+expect_ok add-statuses -f "$CHART_DIR/ci/minimal-values.yaml" \
+  --set redmine.additionalCalendarStatusIds[0]=1 \
+  --set redmine.additionalCalendarStatusIds[1]=4 \
+  --set redmine.additionalCalendarStatusIds[2]=5 \
+  --set redmine.additionalCalendarStatusIds[3]=6
+check add-statuses 'additional_calendar_status_ids = [1,4,5,6]'
+
 cat >"$WORK/escaped-name.values.yaml" <<'ESC'
 redmine: { baseUrl: "https://r.example.test" }
 nextcloud: { calendarUrl: "https://c.example.test/dav/" }
@@ -184,6 +202,25 @@ expect_fail parallel-zero "minimum" \
 
 expect_fail bad-status-id "minimum" \
   -f "$CHART_DIR/ci/minimal-values.yaml" --set redmine.inProgressStatusIds[0]=0
+
+expect_fail dup-add-status "items at 0 and 1 are equal" \
+  -f "$CHART_DIR/ci/minimal-values.yaml" \
+  --set redmine.additionalCalendarStatusIds[0]=1 \
+  --set redmine.additionalCalendarStatusIds[1]=1
+
+cat >"$WORK/overlap-status.values.yaml" <<'OVLP'
+redmine:
+  baseUrl: "https://r.example.test"
+  inProgressStatusIds: [3, 4]
+  additionalCalendarStatusIds: [4, 5]
+nextcloud: { calendarUrl: "https://c.example.test/dav/" }
+secrets: { existingSecret: s }
+OVLP
+expect_fail overlap-status "overlaps redmine.inProgressStatusIds: 4" \
+  -f "$WORK/overlap-status.values.yaml"
+
+expect_fail zero-add-status "minimum" \
+  -f "$CHART_DIR/ci/minimal-values.yaml" --set redmine.additionalCalendarStatusIds[0]=0
 
 expect_fail both-ca "mutually exclusive" \
   -f "$CHART_DIR/ci/minimal-values.yaml" \

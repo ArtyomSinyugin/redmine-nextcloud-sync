@@ -7,7 +7,7 @@ reflected here.
 ## Binary
 
 - Name: `redmine-nextcloud-sync`
-- Version: `0.1.0` (see `Cargo.toml`, printed by `--version`)
+- Version: `0.2.0` (see `Cargo.toml`, printed by `--version`)
 - Built with stable Rust, no nightly features; `#![forbid(unsafe_code)]`.
 
 ## CLI

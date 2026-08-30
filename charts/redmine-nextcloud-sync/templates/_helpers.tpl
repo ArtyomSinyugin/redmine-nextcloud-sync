@@ -75,6 +75,12 @@ Domain invariants JSON Schema cannot express. Fail fast at template time.
 {{- end -}}
 {{- $seen = append $seen .redmineUserId -}}
 {{- end -}}
+{{- $inProgress := .Values.redmine.inProgressStatusIds -}}
+{{- range default list .Values.redmine.additionalCalendarStatusIds -}}
+{{- if has . $inProgress -}}
+{{- fail (printf "redmine.additionalCalendarStatusIds overlaps redmine.inProgressStatusIds: %v" .) -}}
+{{- end -}}
+{{- end -}}
 {{- if and .Values.tls.ca.configMapName .Values.tls.ca.secretName -}}
 {{- fail "tls.ca.configMapName and tls.ca.secretName are mutually exclusive" -}}
 {{- end -}}

@@ -28,6 +28,7 @@ data:
     api_key_env = "REDMINE_API_KEY"
     project_ids = {{ toJson .Values.redmine.projectIds }}
     in_progress_status_ids = {{ toJson .Values.redmine.inProgressStatusIds }}
+    additional_calendar_status_ids = {{ toJson (default list .Values.redmine.additionalCalendarStatusIds) }}
 
     [nextcloud]
     calendar_url = {{ include "rncs.tomlString" .Values.nextcloud.calendarUrl }}

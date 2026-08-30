@@ -51,10 +51,16 @@
       "required": ["baseUrl", "inProgressStatusIds"],
       "properties": {
         "baseUrl": { "type": "string" },
-        "projectIds": { "type": "array", "items": { "type": "integer", "minimum": 1 } },
+        "projectIds": { "type": "array", "uniqueItems": true, "items": { "type": "integer", "minimum": 1 } },
         "inProgressStatusIds": {
           "type": "array",
           "minItems": 1,
+          "uniqueItems": true,
+          "items": { "type": "integer", "minimum": 1 }
+        },
+        "additionalCalendarStatusIds": {
+          "type": "array",
+          "uniqueItems": true,
           "items": { "type": "integer", "minimum": 1 }
         }
       }
