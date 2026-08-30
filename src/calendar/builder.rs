@@ -1,3 +1,5 @@
+use std::str::FromStr;
+
 use chrono::{DateTime, NaiveDate, Utc};
 use icalendar::{Calendar, Component, Event, EventLike, Property};
 use sha2::Digest;
@@ -217,7 +219,9 @@ pub fn build_member_day_event(
         kind: crate::sync::ManagedKind::MemberDay,
         object_id,
         start: date,
-        end_exclusive: crate::domain::event_date_range_exclusive_end(date)?,
+        end_exclusive: date
+            .checked_add_days(chrono::Days::new(1))
+            .ok_or(crate::domain::IssueDateError::EndDateOverflow { date })?,
         summary,
         description,
         color: colors.for_level(level).to_owned(),
@@ -349,13 +353,13 @@ pub enum CalendarError {
 /// `DTSTART`/`DTEND` dates, the given `LAST-MODIFIED` and `SEQUENCE`, and
 /// everything else (UID, SUMMARY, X-properties) preserved verbatim.
 ///
-/// Used for the one-time legacy cutover truncation. The input must contain
-/// exactly one `VEVENT`; `DTEND` is replaced even when absent. Lines are
-/// unfolded first, then re-folded at 75 octets per RFC 5545.
+/// Used for the one-time legacy cutover truncation. The input must contain a
+/// single `VEVENT`; `DTEND` is replaced even when absent. Parsing, escaping
+/// and line folding are delegated to the `icalendar` serializer.
 ///
 /// # Errors
 ///
-/// Returns a string error when the payload has no `VEVENT`.
+/// Returns a string error when the payload cannot be parsed or has no `VEVENT`.
 pub fn truncate_event_dates(
     payload: &str,
     start_inclusive: NaiveDate,
@@ -363,113 +367,42 @@ pub fn truncate_event_dates(
     last_modified: DateTime<Utc>,
     sequence: u32,
 ) -> Result<String, String> {
-    // Unfold continued lines (continuation = leading space or tab).
-    let mut unfolded: Vec<String> = Vec::new();
-    for physical_line in payload.lines() {
-        let line = physical_line.trim_end_matches('\r');
-        if line.starts_with([' ', '\t']) {
-            if let Some(previous) = unfolded.last_mut() {
-                previous.push_str(&line[1..]);
-            }
-        } else {
-            unfolded.push(line.to_owned());
-        }
-    }
-
-    let new_start = format!("DTSTART;VALUE=DATE:{}", start_inclusive.format("%Y%m%d"));
-    let new_end = format!("DTEND;VALUE=DATE:{}", end_exclusive.format("%Y%m%d"));
-    let new_modified = format!("LAST-MODIFIED:{}", last_modified.format("%Y%m%dT%H%M%SZ"));
-    let new_sequence = format!("SEQUENCE:{sequence}");
-
-    let mut out: Vec<String> = Vec::with_capacity(unfolded.len());
-    let mut in_event = false;
-    for line in &unfolded {
-        if line.eq_ignore_ascii_case("BEGIN:VEVENT") {
-            in_event = true;
-            out.push(line.clone());
-            continue;
-        }
-        if line.eq_ignore_ascii_case("END:VEVENT") {
-            out.push(new_modified.clone());
-            out.push(new_sequence.clone());
-            out.push(line.clone());
-            in_event = false;
-            continue;
-        }
-        if in_event {
-            let name = line
-                .split_once(':')
-                .map(|(name, _)| name.split(';').next().unwrap_or(name))
-                .unwrap_or_default();
-            if name.eq_ignore_ascii_case("DTSTART") {
-                out.push(new_start.clone());
-                continue;
-            }
-            if name.eq_ignore_ascii_case("DTEND") {
-                out.push(new_end.clone());
-                continue;
-            }
-            if name.eq_ignore_ascii_case("LAST-MODIFIED") || name.eq_ignore_ascii_case("SEQUENCE") {
-                // Replaced right before END:VEVENT; drop the original line.
-                continue;
-            }
-        }
-        out.push(line.clone());
-    }
-
-    if !out
-        .iter()
-        .any(|line| line.eq_ignore_ascii_case("BEGIN:VEVENT"))
-    {
+    // The payload may be a full `VCALENDAR` document (the normal case for
+    // legacy objects written by this service) or a bare `VEVENT`; the parser
+    // accepts both.
+    let calendar = icalendar::Calendar::from_str(payload)
+        .map_err(|error| format!("cannot parse legacy payload: {error}"))?;
+    let Some(icalendar::CalendarComponent::Event(mut event)) =
+        calendar.components.into_iter().next()
+    else {
         return Err("payload has no VEVENT to truncate".to_owned());
-    }
+    };
 
-    let mut ics = String::new();
-    for line in &out {
-        fold_line(&mut ics, line)?;
-    }
+    // Re-set the properties in place (the serializer replaces same-key
+    // values, so remove first when the original form may differ).
+    event.remove_starts();
+    event.starts(start_inclusive);
+    event.remove_ends();
+    event.ends(end_exclusive);
+    event.last_modified(last_modified);
+    event.sequence(sequence);
+
+    let mut calendar = Calendar::empty();
+    calendar.append_property(Property::new("VERSION", "2.0"));
+    calendar.append_property(Property::new("PRODID", PRODUCER_ID));
+    calendar.append_property(Property::new("CALSCALE", "GREGORIAN"));
+    calendar.push(event);
+    let mut ics = calendar.to_string();
+    // Normalize the trailing newline to a single CRLF, like `render_calendar`.
+    let content_len = ics.trim_end_matches(['\r', '\n']).len();
+    ics.truncate(content_len);
+    ics.push_str("\r\n");
     Ok(ics)
-}
-
-/// Appends one unfolded content line with CRLF endings, folded at 75 octets
-/// per RFC 5545 (continuation lines start with a single space).
-fn fold_line(out: &mut String, line: &str) -> Result<(), String> {
-    use std::fmt::Write;
-    let bytes = line.as_bytes();
-    if bytes.len() <= 75 {
-        write!(out, "{line}\r\n")
-            .map_err(|error| format!("cannot write iCalendar line: {error}"))?;
-        return Ok(());
-    }
-    // Cut on char boundaries, first segment up to 75 octets.
-    let mut start = 0usize;
-    let mut first = true;
-    while start < line.len() {
-        let limit = if first { 75 } else { 74 };
-        let mut end = start + limit;
-        while end > start && !line.is_char_boundary(end) {
-            end -= 1;
-        }
-        let segment = &line[start..end];
-        if first {
-            write!(out, "{segment}\r\n")
-                .map_err(|error| format!("cannot write iCalendar line: {error}"))?;
-            first = false;
-        } else {
-            write!(out, " {segment}\r\n")
-                .map_err(|error| format!("cannot write iCalendar line: {error}"))?;
-        }
-        start = end;
-    }
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::OnceLock;
-
     use chrono::{TimeZone, Utc};
-    use url::Url;
 
     use super::*;
     use crate::domain::Reference;
@@ -502,17 +435,15 @@ mod tests {
         NaiveDate::from_ymd_opt(2026, 7, day).expect("valid date")
     }
 
-    static TEST_BASE_URL: OnceLock<Url> = OnceLock::new();
-
-    fn test_base_url() -> &'static Url {
-        TEST_BASE_URL
-            .get_or_init(|| Url::parse("https://redmine.example.test/").expect("valid URL"))
-    }
+    /// The base URL is parsed once per test binary; it is valid by construction.
+    static TEST_BASE_URL: std::sync::OnceLock<url::Url> = std::sync::OnceLock::new();
 
     fn ctx(sequence: u32) -> RenderContext<'static> {
+        let base_url = TEST_BASE_URL
+            .get_or_init(|| url::Url::parse("https://redmine.example.test/").expect("valid URL"));
         RenderContext {
             source_id: "alt-orchestra",
-            redmine_base_url: test_base_url(),
+            redmine_base_url: base_url,
             dtstamp: timestamp(),
             last_modified: timestamp(),
             sequence,
@@ -692,7 +623,7 @@ mod tests {
             &colors(),
             RenderContext {
                 source_id: "alt-orchestra",
-                redmine_base_url: &Url::parse("https://my.basealt.space/redmine/")
+                redmine_base_url: &url::Url::parse("https://my.basealt.space/redmine/")
                     .expect("valid URL"),
                 dtstamp: timestamp(),
                 last_modified: timestamp(),
