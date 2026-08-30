@@ -76,6 +76,7 @@ pub fn redmine_config(server_url: &str) -> RedmineConfig {
         api_key_env: "REDMINE_API_KEY".to_owned(),
         project_ids: vec![12],
         in_progress_status_ids: vec![3],
+        additional_calendar_status_ids: Vec::new(),
         page_size: 100,
     }
 }

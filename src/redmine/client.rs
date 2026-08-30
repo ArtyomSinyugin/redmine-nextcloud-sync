@@ -387,6 +387,7 @@ mod tests {
             api_key_env: "REDMINE_API_KEY".to_owned(),
             project_ids: vec![12],
             in_progress_status_ids: vec![3],
+            additional_calendar_status_ids: Vec::new(),
             page_size: 100,
         }
     }
@@ -397,6 +398,7 @@ mod tests {
             api_key_env: "REDMINE_API_KEY".to_owned(),
             project_ids: vec![12, 13],
             in_progress_status_ids: vec![3, 5],
+            additional_calendar_status_ids: Vec::new(),
             page_size: 100,
         }
     }

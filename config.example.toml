@@ -15,7 +15,14 @@ development_allow_http = false
 base_url = "https://redmine.example.test"
 api_key_env = "REDMINE_API_KEY"
 project_ids = [12]
+
+# Only these statuses affect WIP/load/overdue.
 in_progress_status_ids = [3]
+
+# Displayed in Nextcloud but ignored by WIP/load/overdue.
+# Obtain IDs with: redmine-nextcloud-sync list-redmine-statuses
+additional_calendar_status_ids = []
+
 page_size = 100
 
 [nextcloud]

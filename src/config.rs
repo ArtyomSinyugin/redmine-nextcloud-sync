@@ -56,8 +56,21 @@ pub struct RedmineConfig {
     #[serde(default)]
     pub project_ids: Vec<u64>,
     pub in_progress_status_ids: Vec<u64>,
+    /// Displayed in the calendar but excluded from WIP, load and overdue.
+    #[serde(default)]
+    pub additional_calendar_status_ids: Vec<u64>,
     #[serde(default = "default_page_size")]
     pub page_size: u16,
+}
+
+impl RedmineConfig {
+    /// The union of workload and display-only status ids, in configuration order.
+    pub fn tracked_status_ids(&self) -> impl Iterator<Item = u64> + '_ {
+        self.in_progress_status_ids
+            .iter()
+            .chain(&self.additional_calendar_status_ids)
+            .copied()
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -214,6 +227,23 @@ impl Config {
                 "redmine.in_progress_status_ids must not be empty",
             ));
         }
+        validate_status_ids(
+            "in_progress_status_ids",
+            &self.redmine.in_progress_status_ids,
+            true,
+        )?;
+        validate_status_ids(
+            "additional_calendar_status_ids",
+            &self.redmine.additional_calendar_status_ids,
+            false,
+        )?;
+        for id in &self.redmine.in_progress_status_ids {
+            if self.redmine.additional_calendar_status_ids.contains(id) {
+                return Err(validation(format!(
+                    "redmine status id {id} is present in both in_progress_status_ids and additional_calendar_status_ids"
+                )));
+            }
+        }
         if !(1..=MAX_PAGE_SIZE).contains(&self.redmine.page_size) {
             return Err(validation(format!(
                 "redmine.page_size must be between 1 and {MAX_PAGE_SIZE}",
@@ -325,6 +355,25 @@ fn validate_source_id(source_id: &str) -> Result<(), ConfigError> {
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
     {
         return Err(validation("service.source_id must match [a-z0-9-]+"));
+    }
+    Ok(())
+}
+
+fn validate_status_ids(
+    field: &str,
+    ids: &[u64],
+    must_be_nonempty: bool,
+) -> Result<(), ConfigError> {
+    if must_be_nonempty && ids.is_empty() {
+        return Err(validation(format!("redmine.{field} must not be empty")));
+    }
+    let mut seen = HashSet::new();
+    for id in ids {
+        if *id == 0 || !seen.insert(*id) {
+            return Err(validation(format!(
+                "redmine.{field} must contain unique non-zero ids"
+            )));
+        }
     }
     Ok(())
 }
@@ -483,6 +532,120 @@ display_name = "Иван Иванов"
         assert_eq!(config.colors.free, "#607D8B");
         assert!(config.team.members[0].enabled);
         assert!(!config.service.development_allow_http);
+    }
+
+    #[test]
+    fn additional_calendar_status_ids_table_driven() {
+        struct Case<'a> {
+            name: &'a str,
+            redmine: &'a str,
+            invalid: bool,
+        }
+
+        let temp = tempdir().expect("temporary directory must be created");
+        let base = valid_toml(&temp.path().join("state.sqlite3"));
+
+        let cases = [
+            // Field absent -> defaults to empty and keeps the old coverage.
+            Case {
+                name: "absent field",
+                redmine: r#"base_url = "https://redmine.example.test"
+api_key_env = "REDMINE_API_KEY"
+project_ids = [12]
+in_progress_status_ids = [3]"#,
+                invalid: false,
+            },
+            Case {
+                name: "empty list",
+                redmine: r#"base_url = "https://redmine.example.test"
+api_key_env = "REDMINE_API_KEY"
+project_ids = [12]
+in_progress_status_ids = [3]
+additional_calendar_status_ids = []"#,
+                invalid: false,
+            },
+            Case {
+                name: "one id",
+                redmine: r#"base_url = "https://redmine.example.test"
+api_key_env = "REDMINE_API_KEY"
+project_ids = [12]
+in_progress_status_ids = [3]
+additional_calendar_status_ids = [1]"#,
+                invalid: false,
+            },
+            Case {
+                name: "duplicate in progress",
+                redmine: r#"base_url = "https://redmine.example.test"
+api_key_env = "REDMINE_API_KEY"
+project_ids = [12]
+in_progress_status_ids = [3, 3]"#,
+                invalid: true,
+            },
+            Case {
+                name: "duplicate additional",
+                redmine: r#"base_url = "https://redmine.example.test"
+api_key_env = "REDMINE_API_KEY"
+project_ids = [12]
+in_progress_status_ids = [3]
+additional_calendar_status_ids = [1, 1]"#,
+                invalid: true,
+            },
+            Case {
+                name: "overlap between lists",
+                redmine: r#"base_url = "https://redmine.example.test"
+api_key_env = "REDMINE_API_KEY"
+project_ids = [12]
+in_progress_status_ids = [3]
+additional_calendar_status_ids = [3]"#,
+                invalid: true,
+            },
+            Case {
+                name: "zero id",
+                redmine: r#"base_url = "https://redmine.example.test"
+api_key_env = "REDMINE_API_KEY"
+project_ids = [12]
+in_progress_status_ids = [3]
+additional_calendar_status_ids = [0]"#,
+                invalid: true,
+            },
+        ];
+
+        for case in cases {
+            let source = base.replace(
+                r#"base_url = "https://redmine.example.test"
+api_key_env = "REDMINE_API_KEY"
+project_ids = [12]
+in_progress_status_ids = [3]"#,
+                case.redmine,
+            );
+            let config: Config = toml::from_str(&source).expect("configuration parses");
+            if case.invalid {
+                assert!(
+                    matches!(config.validate(), Err(ConfigError::Validation(_))),
+                    "case {}: expected invalid configuration",
+                    case.name
+                );
+            } else {
+                config
+                    .validate()
+                    .unwrap_or_else(|error| panic!("case {}: unexpected error {error}", case.name));
+            }
+        }
+    }
+
+    #[test]
+    fn tracked_status_ids_is_the_union_of_both_lists() {
+        let temp = tempdir().expect("temporary directory must be created");
+        let source = valid_toml(&temp.path().join("state.sqlite3")).replace(
+            "in_progress_status_ids = [3]",
+            "in_progress_status_ids = [3]\nadditional_calendar_status_ids = [1, 4]",
+        );
+        let config: Config = toml::from_str(&source).expect("configuration parses");
+
+        assert_eq!(
+            config.redmine.tracked_status_ids().collect::<Vec<_>>(),
+            vec![3, 1, 4]
+        );
     }
 
     #[test]
