@@ -85,7 +85,10 @@ impl ManagedResourceName {
             ManagedKind::MemberSummary => "summary",
             ManagedKind::MemberDay => "member-day",
         };
-        format!("rm-{source_id}-{kind}-{object_id}.ics")
+        // Member-day ids are stored as `{user_id}:{YYYYMMDD}`; the wire form
+        // uses a dash. Legacy kinds store plain decimal ids.
+        let id = object_id.replace(':', "-");
+        format!("rm-{source_id}-{kind}-{id}.ics")
     }
 
     /// The object kind.
