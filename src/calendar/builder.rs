@@ -312,6 +312,137 @@ pub fn build_member_summary_event(
     })
 }
 
+/// Builds the logical spec of one daily per-member row.
+///
+/// `issue_indices` are positions in the shared issue snapshot; only their ids
+/// and statuses are read. The summary carries no issue links (the full list
+/// lives in the description), so the event has no single `URL`.
+///
+/// # Errors
+///
+/// Returns [`CalendarError::IssueDate`] when the all-day range overflows.
+#[allow(clippy::too_many_arguments)]
+pub fn build_member_day_event(
+    member: &TeamMember,
+    date: NaiveDate,
+    in_progress_count: usize,
+    level: LoadLevel,
+    issues: &[Issue],
+    issue_indices: &[usize],
+    status_order: &StatusOrder<'_>,
+    colors: &ColorPalette,
+    ctx: RenderContext<'_>,
+) -> Result<EventSpec, CalendarError> {
+    let RenderContext {
+        source_id,
+        redmine_base_url,
+        ..
+    } = ctx;
+    let object_id = format!("{}:{}", member.redmine_user_id, date.format("%Y%m%d"));
+    let uid = format!(
+        "rm-{source_id}-member-day-{}-{}@{UID_DOMAIN}",
+        member.redmine_user_id,
+        date.format("%Y%m%d")
+    );
+    let summary = format!(
+        "{} — {}",
+        member.display_name,
+        load_label(level, in_progress_count)
+    );
+    let description = member_day_description(
+        member,
+        date,
+        issues,
+        issue_indices,
+        status_order,
+        in_progress_count,
+        redmine_base_url,
+    );
+
+    Ok(EventSpec {
+        uid,
+        name: crate::sync::ManagedResourceName::render(
+            source_id,
+            crate::sync::ManagedKind::MemberDay,
+            &object_id,
+        ),
+        kind: crate::sync::ManagedKind::MemberDay,
+        object_id,
+        start: date,
+        end_exclusive: crate::domain::event_date_range_exclusive_end(date)?,
+        summary,
+        description,
+        color: colors.for_level(level).to_owned(),
+        categories: format!(
+            "REDMINE,WORKLOAD-SUMMARY,MEMBER-DAY,{}",
+            load_category(level)
+        ),
+        url: None,
+        x_properties: vec![
+            ("X-REDMINE-SOURCE-ID", source_id.to_owned()),
+            ("X-REDMINE-ASSIGNEE-ID", member.redmine_user_id.to_string()),
+            (
+                "X-REDMINE-SNAPSHOT-DATE",
+                date.format("%Y-%m-%d").to_string(),
+            ),
+            ("X-WORKLOAD-LEVEL", level.as_str().to_owned()),
+            ("X-SYNC-OWNER", UID_DOMAIN.to_owned()),
+        ],
+    })
+}
+
+/// The configured display order of tracked statuses: in-progress first, then
+/// additional calendar statuses, each in configuration order.
+#[derive(Debug, Clone, Copy)]
+pub struct StatusOrder<'a> {
+    pub in_progress: &'a [u64],
+    pub additional: &'a [u64],
+}
+
+fn member_day_description(
+    member: &TeamMember,
+    date: NaiveDate,
+    issues: &[Issue],
+    issue_indices: &[usize],
+    status_order: &StatusOrder<'_>,
+    in_progress_count: usize,
+    redmine_base_url: &url::Url,
+) -> String {
+    let mut lines = vec![
+        format!("Дата: {}", date.format("%Y-%m-%d")),
+        format!("Исполнитель: {}", member.display_name),
+        format!("Задач в работе: {in_progress_count}"),
+        format!("Всего отображаемых задач: {}", issue_indices.len()),
+    ];
+    if issue_indices.is_empty() {
+        lines.push("Задач на эту дату нет.".to_owned());
+    } else {
+        // The snapshot is sorted by issue id, so each status group stays
+        // deterministic without an extra sort.
+        for status_id in status_order
+            .in_progress
+            .iter()
+            .chain(status_order.additional)
+        {
+            let entries: Vec<&Issue> = issue_indices
+                .iter()
+                .map(|&index| &issues[index])
+                .filter(|issue| issue.status.id == *status_id)
+                .collect();
+            if entries.is_empty() {
+                continue;
+            }
+            let status_name = &entries[0].status.name;
+            lines.push(format!("{status_name}:"));
+            for issue in entries {
+                lines.push(format!("- {}", issue_url(redmine_base_url, issue.id)));
+            }
+        }
+    }
+    lines.push("Управляется автоматически. Не редактировать.".to_owned());
+    lines.join("\n")
+}
+
 fn task_summary(
     member: &TeamMember,
     issue: &Issue,
@@ -923,5 +1054,147 @@ mod tests {
         let a = task_payload(false);
         let b = task_payload(false);
         assert_eq!(a.ics, b.ics);
+    }
+
+    fn member_day_spec(issues: &[Issue], indices: &[usize]) -> EventSpec {
+        build_member_day_event(
+            &member(),
+            date(25),
+            1,
+            LoadLevel::Low,
+            issues,
+            indices,
+            &StatusOrder {
+                in_progress: &[3],
+                additional: &[4],
+            },
+            &colors(),
+            ctx(0),
+        )
+        .expect("member day must build")
+    }
+
+    #[test]
+    fn member_day_renders_stable_identity_and_all_day_range() {
+        let spec = member_day_spec(&[], &[]);
+        assert_eq!(
+            spec.uid,
+            "rm-alt-orchestra-member-day-17-20260725@redmine-nextcloud-sync"
+        );
+        assert_eq!(spec.name, "rm-alt-orchestra-member-day-17-20260725.ics");
+        assert_eq!(spec.object_id, "17:20260725");
+        let ics = spec.render(timestamp(), 0).expect("render").ics;
+        assert!(ics.contains("DTSTART;VALUE=DATE:20260725"));
+        assert!(ics.contains("DTEND;VALUE=DATE:20260726"));
+        assert!(ics.contains("TRANSP:TRANSPARENT"));
+    }
+
+    #[test]
+    fn member_day_summary_uses_load_label_and_color() {
+        let spec = member_day_spec(&[], &[]);
+        let unfolded = unfold(&spec.render(timestamp(), 0).expect("render").ics);
+        assert_eq!(
+            property_value(&unfolded, "SUMMARY"),
+            "Иван Иванов — низкая загрузка (1)"
+        );
+        assert!(
+            spec.render(timestamp(), 0)
+                .expect("render")
+                .ics
+                .contains("COLOR:#43A047")
+        );
+    }
+
+    #[test]
+    fn member_day_empty_day_has_plain_description() {
+        let spec = member_day_spec(&[], &[]);
+        assert_eq!(spec.url, None);
+        let description = property_value(
+            &unfold(&spec.render(timestamp(), 0).expect("render").ics),
+            "DESCRIPTION",
+        );
+        assert!(description.contains("Дата: 2026-07-25"));
+        assert!(description.contains("Исполнитель: Иван Иванов"));
+        assert!(description.contains("Задач в работе: 1"));
+        assert!(description.contains("Всего отображаемых задач: 0"));
+        assert!(description.contains("Задач на эту дату нет."));
+        assert!(description.contains("Управляется автоматически. Не редактировать."));
+    }
+
+    #[test]
+    fn member_day_groups_issues_by_status_with_full_urls() {
+        let mut issues = [
+            issue(101, Some(date(25)), Some(date(28))),
+            issue(102, Some(date(25)), Some(date(28))),
+            issue(103, Some(date(25)), Some(date(28))),
+        ];
+        for issue in &mut issues {
+            issue.status.id = 4;
+        }
+        let spec = member_day_spec(&issues, &[0, 1, 2]);
+        let description = property_value(
+            &unfold(&spec.render(timestamp(), 0).expect("render").ics),
+            "DESCRIPTION",
+        );
+        assert!(description.contains("Всего отображаемых задач: 3"));
+        assert!(description.contains("- https://redmine.example.test/issues/101"));
+        assert!(description.contains("- https://redmine.example.test/issues/102"));
+        assert!(description.contains("- https://redmine.example.test/issues/103"));
+        assert!(!description.contains("RM#"));
+    }
+
+    #[test]
+    fn member_day_uses_subpath_base_url_for_issue_links() {
+        let issues = [issue(101, Some(date(25)), Some(date(28)))];
+        let spec = build_member_day_event(
+            &member(),
+            date(25),
+            1,
+            LoadLevel::Low,
+            &issues,
+            &[0],
+            &StatusOrder {
+                in_progress: &[3],
+                additional: &[],
+            },
+            &colors(),
+            RenderContext {
+                source_id: "alt-orchestra",
+                redmine_base_url: &Url::parse("https://my.basealt.space/redmine/")
+                    .expect("valid URL"),
+                dtstamp: timestamp(),
+                last_modified: timestamp(),
+                sequence: 0,
+            },
+        )
+        .expect("member day must build");
+        let description = property_value(
+            &unfold(&spec.render(timestamp(), 0).expect("render").ics),
+            "DESCRIPTION",
+        );
+        assert!(description.contains("- https://my.basealt.space/redmine/issues/101"));
+    }
+
+    #[test]
+    fn member_day_has_deterministic_fingerprint() {
+        let a = member_day_spec(&[], &[]);
+        let b = member_day_spec(&[], &[]);
+        assert_eq!(a.fingerprint(), b.fingerprint());
+        let changed = build_member_day_event(
+            &member(),
+            date(26),
+            1,
+            LoadLevel::Low,
+            &[],
+            &[],
+            &StatusOrder {
+                in_progress: &[3],
+                additional: &[4],
+            },
+            &colors(),
+            ctx(0),
+        )
+        .expect("member day must build");
+        assert_ne!(a.fingerprint(), changed.fingerprint());
     }
 }
