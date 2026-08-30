@@ -16,7 +16,7 @@ use crate::{
 };
 
 use super::{
-    planner::{DesiredEvent, PlanInput, PlannedDelete, plan_desired_events},
+    planner::{PlanInput, PlannedDelete, PlannedUpdate, RenderedEvent, plan_desired_events},
     reconciler::reconcile,
 };
 
@@ -41,39 +41,6 @@ pub struct RunParams<'a> {
     pub colors: &'a ColorPalette,
     /// The timestamp used for `DTSTAMP`/`LAST-MODIFIED` in built events.
     pub dtstamp: DateTime<Utc>,
-}
-
-/// Builds a [`RunParams`] from owned values, borrowing them for `'static`.
-///
-/// Intended for tests and one-shot invocations where the caller keeps the owned
-/// data alive for the duration of the sync. Not suitable when the borrowed data
-/// must outlive the owning function.
-pub struct OwnedRunParams {
-    pub source_id: String,
-    pub redmine_base_url: String,
-    pub issues: Vec<Issue>,
-    pub team: Vec<TeamMember>,
-    pub in_progress_status_ids: Vec<u64>,
-    pub today: chrono::NaiveDate,
-    pub colors: ColorPalette,
-    pub dtstamp: DateTime<Utc>,
-}
-
-impl OwnedRunParams {
-    /// Borrows this owned parameter set as a [`RunParams`].
-    #[must_use]
-    pub fn borrow(&self) -> RunParams<'_> {
-        RunParams {
-            source_id: &self.source_id,
-            redmine_base_url: &self.redmine_base_url,
-            issues: &self.issues,
-            team: &self.team,
-            in_progress_status_ids: &self.in_progress_status_ids,
-            today: self.today,
-            colors: &self.colors,
-            dtstamp: self.dtstamp,
-        }
-    }
 }
 
 /// Runs one complete reconciliation cycle against the live calendar and SQLite.
@@ -236,13 +203,15 @@ async fn apply_plan(inputs: ApplyPlan<'_>) -> Result<SyncOutcome, Error> {
 /// Creates every planned object with bounded concurrency.
 async fn apply_creates(
     caldav: &CalDavClient,
-    creates: Vec<DesiredEvent>,
+    creates: Vec<RenderedEvent>,
     parallelism: usize,
-) -> Result<Vec<(DesiredEvent, EntityTag)>, Error> {
+) -> Result<Vec<(RenderedEvent, EntityTag)>, Error> {
     let mut upserts = Vec::new();
     let mut pending = stream::iter(creates)
         .map(|event| async move {
-            let result = caldav.create_resource(&event.name, &event.ics).await;
+            let result = caldav
+                .create_resource(event.desired.name(), &event.ics)
+                .await;
             crate::telemetry::record_caldav("create", result.is_ok());
             result.map(|etag| (event, etag))
         })
@@ -256,18 +225,17 @@ async fn apply_creates(
 /// Updates every planned object with bounded concurrency.
 async fn apply_updates(
     caldav: &CalDavClient,
-    updates: Vec<DesiredEvent>,
+    updates: Vec<PlannedUpdate>,
     parallelism: usize,
-) -> Result<Vec<(DesiredEvent, EntityTag)>, Error> {
+) -> Result<Vec<(RenderedEvent, EntityTag)>, Error> {
     let mut upserts = Vec::new();
     let mut pending = stream::iter(updates)
-        .map(|event| async move {
-            let etag = event.etag.clone().ok_or_else(|| Error::MissingEntityTag {
-                resource: event.name.clone(),
-            })?;
-            let result = caldav.update_resource(&event.name, &etag, &event.ics).await;
+        .map(|update| async move {
+            let result = caldav
+                .update_resource(update.event.desired.name(), &update.etag, &update.event.ics)
+                .await;
             crate::telemetry::record_caldav("update", result.is_ok());
-            result.map(|new_etag| (event, new_etag))
+            result.map(|new_etag| (update.event, new_etag))
         })
         .buffer_unordered(parallelism);
     while let Some(result) = pending.next().await {
@@ -296,15 +264,15 @@ async fn apply_deletes(
     Ok(removed)
 }
 
-fn managed_object(source_id: &str, event: &DesiredEvent, etag: EntityTag) -> ManagedObject {
+fn managed_object(source_id: &str, event: &RenderedEvent, etag: EntityTag) -> ManagedObject {
     ManagedObject {
         source_id: source_id.to_owned(),
-        object_kind: event.kind.clone(),
-        object_id: event.object_id.clone(),
-        href: event.name.clone(),
-        uid: event.uid.clone(),
+        object_kind: event.desired.kind().as_str().to_owned(),
+        object_id: event.desired.object_id().to_string(),
+        href: event.desired.name().to_owned(),
+        uid: event.desired.uid().to_owned(),
         etag: Some(etag),
-        payload_hash: event.payload_hash.clone(),
+        payload_hash: event.desired.payload_hash.clone(),
         sequence: event.sequence,
     }
 }

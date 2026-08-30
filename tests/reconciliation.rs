@@ -12,14 +12,16 @@ use chrono::{NaiveDate, TimeZone, Utc};
 use redmine_nextcloud_sync::{
     domain::Issue,
     state::StateRepository,
-    sync::runner::{OwnedRunParams, run_sync_dry_run, run_sync_once},
+    sync::runner::{run_sync_dry_run, run_sync_once},
 };
 use wiremock::matchers::{body_string_contains, header, method};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const SOURCE: &str = "alt-orchestra";
 
-use support::{caldav_client as client, colors, issue as support_issue, listing_response, team};
+use support::{
+    OwnedRunParams, caldav_client as client, colors, issue as support_issue, listing_response, team,
+};
 
 fn issue(id: u64, assignee: u64, due_day: u32) -> Issue {
     support_issue(id, Some(assignee), Some(due_day))

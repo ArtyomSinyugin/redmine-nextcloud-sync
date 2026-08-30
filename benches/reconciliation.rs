@@ -82,12 +82,12 @@ fn run_reconciliation(count: usize) {
     let current: Vec<Resource> = desired
         .iter()
         .map(|event| Resource {
-            href: event.name.clone(),
+            href: event.name().to_owned(),
             etag: Some(EntityTag::parse("\"live\"").expect("valid tag")),
             content_type: None,
             calendar_data: Some(format!(
-                "BEGIN:VCALENDAR\r\nUID:{}\r\nX-SYNC-OWNER:redmine-nextcloud-sync\r\nX-REDMINE-SOURCE-ID:{SOURCE}\r\nEND:VCALENDAR",
-                event.uid
+                "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:{}\r\nSEQUENCE:1\r\nX-SYNC-OWNER:redmine-nextcloud-sync\r\nX-REDMINE-SOURCE-ID:{SOURCE}\r\nEND:VEVENT\r\nEND:VCALENDAR",
+                event.uid()
             )),
         })
         .collect();
@@ -95,10 +95,10 @@ fn run_reconciliation(count: usize) {
         .iter()
         .map(|event| ManagedObject {
             source_id: SOURCE.to_owned(),
-            object_kind: event.kind.clone(),
-            object_id: event.object_id.clone(),
-            href: format!("/cal/team/{}", event.name),
-            uid: event.uid.clone(),
+            object_kind: event.kind().as_str().to_owned(),
+            object_id: event.object_id().to_string(),
+            href: format!("/cal/team/{}", event.name()),
+            uid: event.uid().to_owned(),
             etag: Some(EntityTag::parse("\"live\"").expect("valid tag")),
             payload_hash: event.payload_hash.clone(),
             sequence: 1,

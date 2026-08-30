@@ -26,24 +26,47 @@ pub struct PlanInput<'a> {
 /// A calendar object the service wants to exist after this cycle.
 #[derive(Debug, Clone)]
 pub struct DesiredEvent {
-    /// `task` or `member_summary`.
-    pub kind: String,
-    /// The Redmine issue id or team member id, as a string.
-    pub object_id: String,
-    /// CalDAV resource file name, e.g. `rm-alt-orchestra-issue-381.ics`.
-    pub name: String,
-    pub uid: String,
-    /// Live ETag for an update; absent for a create.
-    pub etag: Option<crate::nextcloud::EntityTag>,
     /// SHA-256 hex digest of the logical spec used for change detection.
     pub payload_hash: String,
-    /// iCalendar revision written to `SEQUENCE`.
-    pub sequence: u32,
-    /// The rendered iCalendar document (CRLF); empty until the object is
-    /// actually created or updated (lazy serialization).
-    pub ics: String,
     /// The logical spec used for lazy rendering.
     pub spec: crate::calendar::EventSpec,
+}
+
+impl DesiredEvent {
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.spec.name
+    }
+
+    #[must_use]
+    pub fn uid(&self) -> &str {
+        &self.spec.uid
+    }
+
+    #[must_use]
+    pub fn kind(&self) -> crate::sync::ManagedKind {
+        self.spec.kind
+    }
+
+    #[must_use]
+    pub fn object_id(&self) -> u64 {
+        self.spec.object_id
+    }
+}
+
+/// A desired event rendered for a create or update operation.
+#[derive(Debug, Clone)]
+pub struct RenderedEvent {
+    pub desired: DesiredEvent,
+    pub sequence: u32,
+    pub ics: String,
+}
+
+/// A rendered update with the mandatory live precondition.
+#[derive(Debug, Clone)]
+pub struct PlannedUpdate {
+    pub event: RenderedEvent,
+    pub etag: crate::nextcloud::EntityTag,
 }
 
 /// A calendar object that should be removed because it is no longer desired.
@@ -67,8 +90,8 @@ pub struct StateObjectKey {
 /// A complete sync plan for one cycle.
 #[derive(Debug, Clone, Default)]
 pub struct SyncPlan {
-    pub creates: Vec<DesiredEvent>,
-    pub updates: Vec<DesiredEvent>,
+    pub creates: Vec<RenderedEvent>,
+    pub updates: Vec<PlannedUpdate>,
     /// Current-state objects (by `name`) that are not in the desired set.
     pub deletes: Vec<PlannedDelete>,
     /// SQLite rows whose resources no longer exist in CalDAV.
@@ -162,22 +185,8 @@ pub fn plan_desired_events(
 }
 
 fn desired_from_spec(spec: crate::calendar::EventSpec) -> DesiredEvent {
-    let kind = spec.kind.to_owned();
-    let object_id = spec.object_id.to_string();
-    let name = spec.name.clone();
-    let uid = spec.uid.clone();
     let payload_hash = spec.fingerprint();
-    DesiredEvent {
-        kind,
-        object_id,
-        name,
-        uid,
-        etag: None,
-        payload_hash,
-        sequence: 0,
-        ics: String::new(),
-        spec,
-    }
+    DesiredEvent { payload_hash, spec }
 }
 
 #[cfg(test)]
@@ -261,9 +270,7 @@ mod tests {
     fn plans_summary_for_zero_load_member() {
         let plan = plan(&[]);
         assert_eq!(plan.len(), 1);
-        assert_eq!(plan[0].kind, "member_summary");
-        // Lazy serialization: the spec exists but no ICS is rendered for a NoOp.
-        assert!(plan[0].ics.is_empty());
+        assert_eq!(plan[0].kind(), crate::sync::ManagedKind::MemberSummary);
         assert!(plan[0].spec.summary.contains("свободен (0)"));
     }
 
@@ -274,9 +281,12 @@ mod tests {
         assert_eq!(plan.len(), 2);
         assert!(
             plan.iter()
-                .any(|e| e.kind == "task" && e.object_id == "381")
+                .any(|e| e.kind() == crate::sync::ManagedKind::Task && e.object_id() == 381)
         );
-        assert!(plan.iter().any(|e| e.kind == "member_summary"));
+        assert!(
+            plan.iter()
+                .any(|e| e.kind() == crate::sync::ManagedKind::MemberSummary)
+        );
     }
 
     #[test]
@@ -285,7 +295,7 @@ mod tests {
         // Only the summary is produced; the undated issue stays in it.
         let plan = plan(&issues);
         assert_eq!(plan.len(), 1);
-        assert_eq!(plan[0].kind, "member_summary");
+        assert_eq!(plan[0].kind(), crate::sync::ManagedKind::MemberSummary);
     }
 
     #[test]
@@ -304,8 +314,14 @@ mod tests {
         let after = vec![issue(381, Some(17), Some(date(30)))];
         let before_plan = plan(&before);
         let after_plan = plan(&after);
-        let task_before = before_plan.iter().find(|e| e.kind == "task").expect("task");
-        let task_after = after_plan.iter().find(|e| e.kind == "task").expect("task");
+        let task_before = before_plan
+            .iter()
+            .find(|e| e.kind() == crate::sync::ManagedKind::Task)
+            .expect("task");
+        let task_after = after_plan
+            .iter()
+            .find(|e| e.kind() == crate::sync::ManagedKind::Task)
+            .expect("task");
         assert_ne!(task_before.payload_hash, task_after.payload_hash);
     }
 
@@ -319,12 +335,9 @@ mod tests {
     }
 
     #[test]
-    fn render_is_lazy_until_reconcile() {
+    fn desired_events_are_unrendered_until_reconcile() {
         let issues = vec![issue(381, Some(17), Some(date(24)))];
         let plan = plan(&issues);
-        assert!(
-            plan.iter().all(|e| e.ics.is_empty()),
-            "no ICS before reconcile"
-        );
+        assert_eq!(plan.len(), 2);
     }
 }

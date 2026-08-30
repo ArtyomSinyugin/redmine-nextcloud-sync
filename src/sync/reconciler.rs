@@ -10,7 +10,9 @@ use crate::{
     sync::managed_name::ManagedResourceName,
 };
 
-use super::planner::{DesiredEvent, PlannedDelete, StateObjectKey, SyncPlan};
+use super::planner::{
+    DesiredEvent, PlannedDelete, PlannedUpdate, RenderedEvent, StateObjectKey, SyncPlan,
+};
 
 /// A remote (live) object merged with its SQLite metadata. Owned by the single
 /// mutable map that reconciliation consumes in one pass.
@@ -122,18 +124,17 @@ pub fn reconcile(
     }
 
     // One pass over the desired set: each object is consumed from the map.
-    for mut event in desired {
-        match remote.remove(&event.name) {
+    for event in desired {
+        match remote.remove(event.name()) {
             None => {
-                render_desired(&mut event, dtstamp)?;
-                plan.creates.push(event);
+                plan.creates.push(render_desired(event, 0, dtstamp)?);
             }
             Some(remote_object) => {
                 // Ownership must be provable from the live object: canonical
                 // name + expected UID + both ownership markers.
-                if !remote_object.owned || remote_object.uid != event.uid {
+                if !remote_object.owned || remote_object.uid != event.uid() {
                     return Err(Error::OwnershipConflict {
-                        name: event.name.clone(),
+                        name: event.name().to_owned(),
                     });
                 }
                 let hash_matches = remote_object
@@ -146,15 +147,16 @@ pub fn reconcile(
                     .as_ref()
                     .is_some_and(|stored| *stored == remote_object.live_etag);
                 if !(hash_matches && etag_matches) {
-                    event.sequence = remote_object
+                    let sequence = remote_object
                         .sequence
                         .ok_or_else(|| {
-                            Error::CalendarPayload(format!("{} has no SEQUENCE", event.name))
+                            Error::CalendarPayload(format!("{} has no SEQUENCE", event.name()))
                         })?
                         .saturating_add(1);
-                    event.etag = Some(remote_object.live_etag);
-                    render_desired(&mut event, dtstamp)?;
-                    plan.updates.push(event);
+                    plan.updates.push(PlannedUpdate {
+                        event: render_desired(event, sequence, dtstamp)?,
+                        etag: remote_object.live_etag,
+                    });
                 }
             }
         }
@@ -180,17 +182,20 @@ pub fn reconcile(
 /// Renders a desired event's ICS in place (lazy serialization: only objects
 /// that actually change are rendered).
 fn render_desired(
-    event: &mut DesiredEvent,
+    event: DesiredEvent,
+    sequence: u32,
     dtstamp: chrono::DateTime<chrono::Utc>,
-) -> Result<(), Error> {
-    if event.ics.is_empty() {
-        event.ics = event
-            .spec
-            .render(dtstamp, event.sequence)
-            .map_err(|error| Error::CalendarPayload(format!("{}: {error}", event.name)))?
-            .ics;
-    }
-    Ok(())
+) -> Result<RenderedEvent, Error> {
+    let ics = event
+        .spec
+        .render(dtstamp, sequence)
+        .map_err(|error| Error::CalendarPayload(format!("{}: {error}", event.name())))?
+        .ics;
+    Ok(RenderedEvent {
+        desired: event,
+        sequence,
+        ics,
+    })
 }
 
 /// Extracts the trailing file name from a DAV href.
@@ -302,7 +307,7 @@ mod tests {
 
     /// Renders the desired event's own iCalendar body and extracts its UID.
     fn uid_of(event: &DesiredEvent) -> String {
-        crate::sync::ManagedResourceName::parse(SOURCE, &event.name)
+        crate::sync::ManagedResourceName::parse(SOURCE, event.name())
             .expect("canonical name")
             .uid()
     }
@@ -322,7 +327,7 @@ mod tests {
         let desired = desired_for(381);
         let state: Vec<ManagedObject> = desired
             .iter()
-            .map(|event| state_row(&event.name, &event.kind, &event.payload_hash))
+            .map(|event| state_row(event.name(), event.kind().as_str(), &event.payload_hash))
             .collect();
         let desired_len = desired.len();
         let plan = reconcile(SOURCE, desired, &[], &state, test_dtstamp()).expect("plan");
@@ -335,12 +340,12 @@ mod tests {
         let desired = desired_for(381);
         let state: Vec<ManagedObject> = desired
             .iter()
-            .map(|event| state_row(&event.name, &event.kind, &event.payload_hash))
+            .map(|event| state_row(event.name(), event.kind().as_str(), &event.payload_hash))
             .collect();
         let current: Vec<Resource> = desired
             .iter()
             .map(|event| Resource {
-                href: event.name.clone(),
+                href: event.name().to_owned(),
                 etag: test_etag("e"),
                 content_type: None,
                 calendar_data: Some(owned_payload(&uid_of(event))),
@@ -357,13 +362,13 @@ mod tests {
         let desired = desired_for(381);
         let state: Vec<ManagedObject> = desired
             .iter()
-            .map(|event| state_row(&event.name, &event.kind, "stale-hash"))
+            .map(|event| state_row(event.name(), event.kind().as_str(), "stale-hash"))
             .collect();
         let desired_len = desired.len();
         let current: Vec<Resource> = desired
             .iter()
             .map(|event| Resource {
-                href: event.name.clone(),
+                href: event.name().to_owned(),
                 etag: test_etag("live"),
                 content_type: None,
                 calendar_data: Some(owned_payload(&uid_of(event))),
@@ -372,11 +377,9 @@ mod tests {
         let plan = reconcile(SOURCE, desired, &current, &state, test_dtstamp()).expect("plan");
         assert_eq!(plan.updates.len(), desired_len);
         assert!(plan.creates.is_empty());
-        assert!(
-            plan.updates
-                .iter()
-                .all(|event| { event.sequence == 2 && event.ics.contains("SEQUENCE:2\r\n") })
-        );
+        assert!(plan.updates.iter().all(|update| {
+            update.event.sequence == 2 && update.event.ics.contains("SEQUENCE:2\r\n")
+        }));
     }
 
     #[test]
@@ -403,8 +406,12 @@ mod tests {
         }];
         let plan = reconcile(SOURCE, desired, &current, &[], test_dtstamp()).expect("plan");
         // The task is present in the calendar -> update, not create; summary is new.
-        assert!(plan.updates.iter().any(|u| u.object_id == "381"));
-        assert!(!plan.creates.iter().any(|c| c.object_id == "381"));
+        assert!(
+            plan.updates
+                .iter()
+                .any(|u| u.event.desired.object_id() == 381)
+        );
+        assert!(!plan.creates.iter().any(|c| c.desired.object_id() == 381));
     }
 
     #[test]
@@ -441,12 +448,12 @@ mod tests {
         let desired = desired_for(381);
         let state: Vec<ManagedObject> = desired
             .iter()
-            .map(|event| state_row(&event.name, &event.kind, &event.payload_hash))
+            .map(|event| state_row(event.name(), event.kind().as_str(), &event.payload_hash))
             .collect();
         let current: Vec<Resource> = desired
             .iter()
             .map(|event| Resource {
-                href: event.name.clone(),
+                href: event.name().to_owned(),
                 etag: test_etag("manually-changed"),
                 content_type: None,
                 calendar_data: Some(owned_payload(&uid_of(event))),
@@ -532,6 +539,6 @@ mod tests {
         let plan = reconcile(SOURCE, desired, &[garbage], &[], test_dtstamp()).expect("plan");
         assert!(plan.deletes.is_empty());
         assert!(plan.updates.is_empty());
-        assert!(plan.creates.iter().any(|c| c.object_id == "381"));
+        assert!(plan.creates.iter().any(|c| c.desired.object_id() == 381));
     }
 }

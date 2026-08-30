@@ -9,12 +9,39 @@ use redmine_nextcloud_sync::{
     config::{NextcloudConfig, RedmineConfig, ServiceConfig},
     domain::{Issue, Reference, TeamMember},
     nextcloud::caldav::CalDavClient,
+    sync::runner::RunParams,
 };
 use url::Url;
 
 pub const SOURCE: &str = "alt-orchestra";
 /// Basic Auth header for `redmine-sync:test-password` (caldav tests).
 pub const CALDAV_AUTH: &str = "Basic cmVkbWluZS1zeW5jOnRlc3QtcGFzc3dvcmQ=";
+
+pub struct OwnedRunParams {
+    pub source_id: String,
+    pub redmine_base_url: String,
+    pub issues: Vec<Issue>,
+    pub team: Vec<TeamMember>,
+    pub in_progress_status_ids: Vec<u64>,
+    pub today: NaiveDate,
+    pub colors: ColorPalette,
+    pub dtstamp: chrono::DateTime<Utc>,
+}
+
+impl OwnedRunParams {
+    pub fn borrow(&self) -> RunParams<'_> {
+        RunParams {
+            source_id: &self.source_id,
+            redmine_base_url: &self.redmine_base_url,
+            issues: &self.issues,
+            team: &self.team,
+            in_progress_status_ids: &self.in_progress_status_ids,
+            today: self.today,
+            colors: &self.colors,
+            dtstamp: self.dtstamp,
+        }
+    }
+}
 
 pub fn service_config() -> ServiceConfig {
     ServiceConfig {
