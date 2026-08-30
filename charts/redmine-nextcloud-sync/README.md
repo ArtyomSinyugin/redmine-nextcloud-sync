@@ -105,9 +105,11 @@ image:
 
 ## Monitoring
 
-Service (по умолчанию ClusterIP) имеет `publishNotReadyAddresses: true`,
+Service всегда имеет безопасный внутренний тип `ClusterIP` и
+`publishNotReadyAddresses: true`,
 поэтому Prometheus продолжает скрапить `/metrics`, даже когда readiness
 падает. ServiceMonitor опционален (`metrics.serviceMonitor.enabled=true`).
+Для локального доступа используйте `kubectl port-forward`.
 
 ## Health checks
 
@@ -159,15 +161,43 @@ helm test <release>
 ```
 
 Запускает тот же application image с командой `check` (валидация конфига,
-Redmine и Nextcloud credentials, доступ к календарю) в отдельном Pod на
-`emptyDir` — основной state PVC **не** монтируется, чтобы не конфликтовать с
-запущенным writer.
+Redmine и Nextcloud credentials, доступ к календарю). Команда не использует
+SQLite, поэтому test Pod не монтирует ни основной PVC, ни writable state.
+
+## NetworkPolicy
+
+`networkPolicy.enabled=true` требует хотя бы одно ingress- или egress-правило:
+пустой список незаметно превратил бы policy в deny-all. Правила передаются в
+Kubernetes без изменения; стандартная NetworkPolicy не умеет FQDN, поэтому
+Redmine и Nextcloud задаются через `namespaceSelector`, `podSelector` или
+`ipBlock`. Для DNS обычно нужен отдельный egress rule, например:
+
+```yaml
+networkPolicy:
+  enabled: true
+  ingress:
+    - from:
+        - namespaceSelector: {}
+      ports:
+        - { protocol: TCP, port: 9187 }
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - { protocol: UDP, port: 53 }
+        - { protocol: TCP, port: 53 }
+    - to:
+        - ipBlock: { cidr: 10.0.0.0/8 }
+      ports:
+        - { protocol: TCP, port: 443 }
+```
 
 ## Known limitations
 
 - Ровно один реплик; нет HPA/VPA/PDB/StatefulSet/Ingress.
-- NetworkPolicy опционален и является pass-through: Kubernetes не умеет
-  выражать FQDN egress, поэтому он **не** ограничивает Redmine/Nextcloud по
-  URL (DNS egress указывать явно).
+- NetworkPolicy опционален и является pass-through; FQDN egress не
+  поддерживается, DNS egress указывается явно.
 - `developmentAllowHttp=true` разрешает plain HTTP — только для разработки.
 - Multiarch/SBOM/подпись обрамления — вне текущего чарта.

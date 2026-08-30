@@ -10,7 +10,7 @@ metadata:
     {{- toYaml . | nindent 4 }}
   {{- end }}
 spec:
-  type: {{ .Values.service.type }}
+  type: ClusterIP
   # Keep endpoints visible while readiness fails so Prometheus keeps scraping
   # /metrics and operators can see the failing target.
   publishNotReadyAddresses: true

@@ -1,8 +1,7 @@
 # Runs the application's own `check` command in a test Pod. It validates the
 # rendered config, Redmine credentials and Nextcloud calendar access without
-# changing anything (--write-test is not used). The main state PVC is NOT
-# mounted: `check` opens its own throwaway state DB on an emptyDir, which
-# avoids colliding with the running writer's file lock.
+# changing anything (--write-test is not used). `check` does not open state,
+# so neither the main PVC nor a throwaway writable volume is mounted.
 apiVersion: v1
 kind: Pod
 metadata:
@@ -60,8 +59,6 @@ spec:
           mountPath: /etc/redmine-nextcloud-sync/ca
           readOnly: true
         {{- end }}
-        - name: state
-          mountPath: /var/lib/redmine-nextcloud-sync
   restartPolicy: Never
   volumes:
     - name: config
@@ -77,5 +74,3 @@ spec:
         secretName: {{ .Values.tls.ca.secretName }}
       {{- end }}
     {{- end }}
-    - name: state
-      emptyDir: {}

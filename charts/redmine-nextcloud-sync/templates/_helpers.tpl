@@ -81,6 +81,9 @@ Domain invariants JSON Schema cannot express. Fail fast at template time.
 {{- if and .Values.metrics.serviceMonitor.enabled (not .Values.service.enabled) -}}
 {{- fail "metrics.serviceMonitor.enabled requires service.enabled=true" -}}
 {{- end -}}
+{{- if and .Values.networkPolicy.enabled (empty .Values.networkPolicy.ingress) (empty .Values.networkPolicy.egress) -}}
+{{- fail "networkPolicy.enabled requires at least one ingress or egress rule; empty rules would deny all traffic" -}}
+{{- end -}}
 {{- if lt (int .Values.terminationGracePeriodSeconds) (add (int .Values.config.shutdownTimeoutSeconds) 10) -}}
 {{- fail "terminationGracePeriodSeconds must be at least config.shutdownTimeoutSeconds + 10" -}}
 {{- end -}}

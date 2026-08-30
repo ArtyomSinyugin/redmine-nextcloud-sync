@@ -85,10 +85,7 @@ http:
 
 service:
   enabled: true
-  type: ClusterIP
   annotations: {}
-  # Keep endpoints (and Prometheus scraping) visible while readiness fails.
-  publishNotReadyAddresses: true
 
 serviceAccount:
   create: false
@@ -157,7 +154,6 @@ networkPolicy:
 terminationGracePeriodSeconds: 60
 
 podAnnotations: {}
-podLabels: {}
 nodeSelector: {}
 tolerations: []
 affinity: {}

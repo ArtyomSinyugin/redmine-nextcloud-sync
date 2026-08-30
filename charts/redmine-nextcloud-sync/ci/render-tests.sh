@@ -76,6 +76,12 @@ check minimal 'listen_address = "0.0.0.0:9187"'
 check minimal 'shutdown_timeout_seconds = 45'
 check minimal "kind: PersistentVolumeClaim"
 check minimal "helm.sh/resource-policy: keep"
+check minimal "type: ClusterIP"
+if grep -qF "emptyDir:" "$WORK/render-minimal.yaml"; then
+  echo "FAIL    Helm check Pod must not mount throwaway state"; fail=1
+else
+  echo "ok      Helm check Pod has no throwaway state"
+fi
 
 expect_ok existing-pvc -f "$CHART_DIR/ci/existing-pvc-values.yaml"
 if grep -qF "kind: PersistentVolumeClaim" "$WORK/render-existing-pvc.yaml"; then
@@ -186,6 +192,9 @@ expect_fail both-ca "mutually exclusive" \
 expect_fail short-grace "shutdownTimeoutSeconds + 10" \
   -f "$CHART_DIR/ci/minimal-values.yaml" \
   --set config.shutdownTimeoutSeconds=55 --set terminationGracePeriodSeconds=60
+
+expect_fail empty-network-policy "empty rules would deny all traffic" \
+  -f "$CHART_DIR/ci/minimal-values.yaml" --set networkPolicy.enabled=true
 
 echo
 if [ "$fail" -eq 0 ]; then
