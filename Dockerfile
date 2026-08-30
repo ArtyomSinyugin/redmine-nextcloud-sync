@@ -1,12 +1,8 @@
 # syntax=docker/dockerfile:1.7
-
-ARG BUILD_IMAGE=registry.altlinux.org/p11/base:latest
-ARG RUNTIME_IMAGE=registry.altlinux.org/p11/distroless-base:latest
-
 # --------------------------------------------------------------------
 # Build
 # --------------------------------------------------------------------
-FROM ${BUILD_IMAGE} AS build
+FROM registry.altlinux.org/p11/base:latest AS build
 
 WORKDIR /work
 
@@ -41,7 +37,7 @@ RUN readelf -d /out/redmine-nextcloud-sync | grep NEEDED
 # --------------------------------------------------------------------
 # Runtime
 # --------------------------------------------------------------------
-FROM ${RUNTIME_IMAGE} AS runtime
+FROM registry.altlinux.org/p11/distroless-base:latest AS runtime
 
 ARG VERSION=dev
 ARG REVISION=unknown
