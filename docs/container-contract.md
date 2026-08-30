@@ -1,10 +1,8 @@
 # Runtime contract of `redmine-nextcloud-sync` (container)
 
 This document fixes the runtime interface that the Dockerfile and the Helm
-chart rely on. It was derived from the application at commit
-`35cf93d` (branch `sisyphus`) by running the binary and reading the source;
-any change to CLI, configuration, paths or probes must be reflected here
-first.
+chart rely on. Any change to CLI, configuration, paths or probes must be
+reflected here.
 
 ## Binary
 
@@ -58,8 +56,9 @@ are safe.
 - WAL mode, so the directory must also hold `state.sqlite3-wal` and
   `state.sqlite3-shm` sidecar files — mount a writable volume on the whole
   directory, not a single file.
-- **Instance lock**: an exclusive advisory lock is held on
-  `<state_path>.lock` (i.e. `/var/lib/redmine-nextcloud-sync/state.lock`)
+- **Instance lock**: an exclusive advisory lock is held on the path produced by
+  Rust `Path::with_extension("lock")`; for `state.sqlite3` this is
+  `/var/lib/redmine-nextcloud-sync/state.lock`
   for the lifetime of the process. A second instance with the same state
   path fails fast with a typed error. This is the single-writer guarantee;
   the chart must never run two Pods against one PVC and must use a
@@ -74,19 +73,18 @@ are safe.
 
 | Command                     | Opens SQLite | Needs Nextcloud secret |
 | --------------------------- | ------------ | ---------------------- |
-| `run`                       | yes          | yes                    |
-| `sync-once`                 | no (dry run semantics; opens only when writing) | yes |
-| `check`                     | **yes** (read/migrate path via `StateRepository::open`) | yes |
+| `run`                       | writer       | yes                    |
+| `sync-once`                 | writer       | yes                    |
+| `sync-once --dry-run`       | read-only snapshot when DB exists; otherwise empty in-memory state | yes |
+| `check`                     | no           | yes                    |
 | `list-redmine-statuses`     | no           | no                     |
 | `list-active-assignees`     | no           | no                     |
 
 Consequences for the chart:
 
 - The main Pod mounts the state PVC.
-- A Helm test pod running `check` must **not** mount the main PVC (it would
-  collide with the running writer's lock); it runs `check` against an
-  `emptyDir` instead. `check` never modifies CalDAV objects unless
-  `--write-test` is passed.
+- A Helm test pod running `check` mounts no state volume. `check` never
+  modifies CalDAV objects unless `--write-test` is passed.
 
 ## Temporary paths
 
@@ -126,9 +124,11 @@ The release binary is dynamically linked against glibc:
 - `libc.so.6`
 - `ld-linux-x86-64.so.2`
 
-All are present in `registry.altlinux.org/p11/distroless-base`. The binary is
-not fully static, so `distroless-static` is not applicable without a
-separate musl/static build effort (out of scope).
+`libgcc_s.so.1` is copied from the builder because the runtime base does not
+contain it. The loader, glibc and libm come from
+`registry.altlinux.org/p11/distroless-base`. The binary is not fully static,
+so `distroless-static` is not applicable without a separate musl/static build
+effort (out of scope).
 
 ## Termination behavior
 

@@ -3,8 +3,9 @@
 Устанавливает сервис синхронизации WIP-загрузки Redmine в календарь Nextcloud.
 
 **This chart intentionally runs exactly one application replica.** Причина:
-SQLite + single-writer reconciliation (эксклюзивный file lock на
-`<state_path>.lock`). Горизонтальное масштабирование требует внешнего state
+SQLite + single-writer reconciliation (для `state.sqlite3` эксклюзивный file
+lock создаётся как `state.lock` через `Path::with_extension("lock")`).
+Горизонтальное масштабирование требует внешнего state
 store и leader election — приложение их не поддерживает, поэтому чарт не
 имеет `replicaCount`, HPA и PDB.
 

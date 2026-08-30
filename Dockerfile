@@ -45,7 +45,7 @@ FROM ${RUNTIME_IMAGE} AS runtime
 
 ARG VERSION=dev
 ARG REVISION=unknown
-ARG SOURCE_URL=https://github.com/ArtyomSinyugin/redmine-nextcloud-sync
+ARG SOURCE_URL
 
 LABEL org.opencontainers.image.title="redmine-nextcloud-sync" \
       org.opencontainers.image.description="Redmine to Nextcloud workload synchronizer" \
