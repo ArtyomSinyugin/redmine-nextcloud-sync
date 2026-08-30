@@ -112,6 +112,7 @@ impl From<&crate::error::Error> for ReadinessReason {
             | Error::CalDavConflict(_)
             | Error::CalendarPayload(_)
             | Error::Service(_)
+            | Error::CalendarDateRolledOver { .. }
             | Error::InvalidUrl(_) => Self::ProtocolError,
         }
     }

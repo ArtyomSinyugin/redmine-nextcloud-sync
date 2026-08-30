@@ -9,6 +9,69 @@ pub struct CalendarIdentity {
     pub sequence: u32,
 }
 
+/// The local all-day dates of the single `VEVENT` in an iCalendar body:
+/// `DTSTART` and `DTEND` (the exclusive end date for all-day events).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EventDates {
+    pub start: chrono::NaiveDate,
+    /// `None` when the event has no parseable `DTEND`.
+    pub end_exclusive: Option<chrono::NaiveDate>,
+}
+
+/// Parses `DTSTART`/`DTEND` after unfolding continued iCalendar lines.
+///
+/// All-day `DATE` values are taken as-is; date-time values are converted to
+/// the configured timezone first. Lines outside the single `VEVENT` and
+/// unknown property names are ignored.
+#[must_use]
+pub fn event_dates(payload: &str, timezone: chrono_tz::Tz) -> Option<EventDates> {
+    let mut start = None;
+    let mut end_exclusive = None;
+    let mut in_event = false;
+
+    for line in unfold(payload) {
+        if line.eq_ignore_ascii_case("BEGIN:VEVENT") {
+            in_event = true;
+            continue;
+        }
+        if line.eq_ignore_ascii_case("END:VEVENT") {
+            break;
+        }
+        if !in_event {
+            continue;
+        }
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        let name = name.split(';').next().unwrap_or(name);
+        if name.eq_ignore_ascii_case("DTSTART") {
+            start = parse_local_date(value, timezone);
+        } else if name.eq_ignore_ascii_case("DTEND") {
+            end_exclusive = parse_local_date(value, timezone);
+        }
+    }
+
+    start.map(|start| EventDates {
+        start,
+        end_exclusive,
+    })
+}
+
+fn parse_local_date(value: &str, timezone: chrono_tz::Tz) -> Option<chrono::NaiveDate> {
+    let value = value.trim();
+    if !value.ends_with('Z') && value.len() == 8 {
+        chrono::NaiveDate::parse_from_str(value, "%Y%m%d").ok()
+    } else {
+        let parsed = chrono::DateTime::parse_from_rfc3339(value).ok()?;
+        Some(
+            parsed
+                .with_timezone(&chrono::Utc)
+                .with_timezone(&timezone)
+                .date_naive(),
+        )
+    }
+}
+
 /// Parses one `VEVENT` identity after unfolding continued iCalendar lines.
 ///
 /// # Errors

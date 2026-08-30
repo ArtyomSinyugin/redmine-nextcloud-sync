@@ -5,18 +5,26 @@
 
 use std::collections::HashMap;
 
+use chrono::{DateTime, NaiveDate, Utc};
+
 use crate::{
-    calendar::parse_identity, error::Error, nextcloud::multistatus::Resource, state::ManagedObject,
+    calendar::{event_dates, parse_identity},
+    error::Error,
+    nextcloud::multistatus::Resource,
+    state::ManagedObject,
     sync::managed_name::ManagedResourceName,
 };
 
 use super::planner::{
-    DesiredEvent, PlannedDelete, PlannedUpdate, RenderedEvent, StateObjectKey, SyncPlan,
+    DesiredEvent, PlannedDelete, PlannedLegacyDelete, PlannedLegacyTruncate, PlannedUpdate,
+    RenderedEvent, StateObjectKey, SyncPlan,
 };
 
 /// A remote (live) object merged with its SQLite metadata. Owned by the single
 /// mutable map that reconciliation consumes in one pass.
 struct RemoteObject {
+    /// CalDAV resource file name (the ownership key).
+    name: String,
     kind: String,
     object_id: String,
     uid: String,
@@ -27,6 +35,8 @@ struct RemoteObject {
     state_etag: Option<crate::nextcloud::EntityTag>,
     sequence: Option<u32>,
     live_etag: crate::nextcloud::EntityTag,
+    /// Raw `calendar-data` for legacy cutover classification.
+    calendar_data: Option<String>,
 }
 
 /// Reconciles the desired events against what is currently present.
@@ -60,8 +70,12 @@ pub fn reconcile(
     desired: Vec<DesiredEvent>,
     current: &[Resource],
     state: &[ManagedObject],
-    dtstamp: chrono::DateTime<chrono::Utc>,
+    today: NaiveDate,
+    timezone: chrono_tz::Tz,
+    dtstamp: DateTime<Utc>,
 ) -> Result<SyncPlan, Error> {
+    let mut plan = SyncPlan::default();
+
     // Single mutable remote map: live objects merged with SQLite metadata.
     let mut remote: HashMap<String, RemoteObject> = HashMap::with_capacity(current.len());
     for resource in current {
@@ -71,12 +85,21 @@ pub fn reconcile(
         let Ok(managed) = ManagedResourceName::parse(source_id, name) else {
             continue;
         };
-        let identity = parse_identity(resource.calendar_data.as_deref().unwrap_or_default())
+        let calendar_data = resource.calendar_data.clone();
+        let identity = parse_identity(calendar_data.as_deref().unwrap_or_default())
             .map_err(Error::CalendarPayload)?;
         let expected_uid = managed.uid();
         let owned = identity.uid == expected_uid
             && identity.owner.as_deref() == Some("redmine-nextcloud-sync")
             && identity.source_id.as_deref() == Some(source_id);
+        // Frozen past member days are immutable forever: they stay in the
+        // calendar and in SQLite but never enter mutable reconciliation.
+        if managed.kind() == crate::sync::ManagedKind::MemberDay {
+            let object_date = member_day_object_date(managed.object_id());
+            if object_date.is_some_and(|date| date < today) {
+                continue;
+            }
+        }
         let live_etag = resource
             .etag
             .clone()
@@ -87,6 +110,7 @@ pub fn reconcile(
             .insert(
                 name.to_owned(),
                 RemoteObject {
+                    name: name.to_owned(),
                     kind: managed.kind().as_str().to_owned(),
                     object_id: managed.object_id().to_owned(),
                     uid: expected_uid,
@@ -95,6 +119,7 @@ pub fn reconcile(
                     state_etag: None,
                     sequence: Some(identity.sequence),
                     live_etag,
+                    calendar_data,
                 },
             )
             .is_some()
@@ -105,11 +130,27 @@ pub fn reconcile(
         }
     }
 
-    let mut plan = SyncPlan::default();
-
     // Merge SQLite rows into the same map (one pass over state). Rows whose
     // resource is absent from the live calendar are stale metadata, never a
     // deletion request: they are recorded for cleanup only.
+    merge_state_rows(&mut remote, state, source_id, &mut plan);
+
+    // One pass over the desired set: each object is consumed from the map.
+    reconcile_desired(desired, &mut remote, dtstamp, &mut plan)?;
+
+    // Whatever remains in the map is stale member-day rows (deleted) or legacy
+    // task/summary objects (classified for the one-time cutover).
+    classify_stale(remote, today, timezone, dtstamp, &mut plan)?;
+
+    Ok(plan)
+}
+
+fn merge_state_rows(
+    remote: &mut HashMap<String, RemoteObject>,
+    state: &[ManagedObject],
+    source_id: &str,
+    plan: &mut SyncPlan,
+) {
     for row in state.iter().filter(|row| row.source_id == source_id) {
         let name = resource_name_from_href(&row.href);
         if let Some(entry) = remote.get_mut(name) {
@@ -122,8 +163,14 @@ pub fn reconcile(
             });
         }
     }
+}
 
-    // One pass over the desired set: each object is consumed from the map.
+fn reconcile_desired(
+    desired: Vec<DesiredEvent>,
+    remote: &mut HashMap<String, RemoteObject>,
+    dtstamp: DateTime<Utc>,
+    plan: &mut SyncPlan,
+) -> Result<(), Error> {
     for event in desired {
         match remote.remove(event.name()) {
             None => {
@@ -147,36 +194,135 @@ pub fn reconcile(
                     .as_ref()
                     .is_some_and(|stored| *stored == remote_object.live_etag);
                 if !(hash_matches && etag_matches) {
-                    let sequence = remote_object
-                        .sequence
-                        .ok_or_else(|| {
-                            Error::CalendarPayload(format!("{} has no SEQUENCE", event.name()))
-                        })?
-                        .saturating_add(1);
+                    let sequence = remote_object.sequence.ok_or_else(|| {
+                        Error::CalendarPayload(format!("{} has no SEQUENCE", event.name()))
+                    })?;
                     plan.updates.push(PlannedUpdate {
-                        event: render_desired(event, sequence, dtstamp)?,
+                        event: render_desired(event, sequence.saturating_add(1), dtstamp)?,
                         etag: remote_object.live_etag,
                     });
                 }
             }
         }
     }
+    Ok(())
+}
 
-    // Whatever remains in the map is stale: live objects that are no longer desired.
-    for (name, remote_object) in remote {
-        if !remote_object.owned {
+/// Classifies leftover (no longer desired) live objects: member-day rows are
+/// deleted; legacy task/summary objects go through the one-time cutover rules.
+fn classify_stale(
+    remote: HashMap<String, RemoteObject>,
+    today: NaiveDate,
+    timezone: chrono_tz::Tz,
+    dtstamp: DateTime<Utc>,
+    plan: &mut SyncPlan,
+) -> Result<(), Error> {
+    for (name, object) in remote {
+        if !object.owned {
             return Err(Error::OwnershipConflict { name });
         }
-        plan.deletes.push(PlannedDelete {
-            kind: remote_object.kind,
-            object_id: remote_object.object_id,
-            name,
-            uid: remote_object.uid,
-            etag: remote_object.live_etag,
-        });
+        match crate::sync::ManagedKind::parse_kind(&object.kind) {
+            Some(crate::sync::ManagedKind::MemberDay) => {
+                plan.deletes.push(PlannedDelete {
+                    kind: object.kind,
+                    object_id: object.object_id,
+                    name,
+                    uid: object.uid,
+                    etag: object.live_etag,
+                });
+            }
+            Some(_) => classify_legacy(object, today, timezone, dtstamp, plan)?,
+            None => {
+                return Err(Error::CalDavProtocol(format!(
+                    "unknown managed kind {kind:?} for resource {name}",
+                    kind = object.kind
+                )));
+            }
+        }
     }
+    Ok(())
+}
 
-    Ok(plan)
+/// One-time legacy cutover: a legacy object ending before today is frozen past
+/// history (kept, its metadata dropped); one starting at/after today is
+/// replaced by member-day rows and deleted; one straddling today is truncated
+/// to `DTEND = today` with a single update.
+fn classify_legacy(
+    object: RemoteObject,
+    today: NaiveDate,
+    timezone: chrono_tz::Tz,
+    dtstamp: DateTime<Utc>,
+    plan: &mut SyncPlan,
+) -> Result<(), Error> {
+    let dates = object
+        .calendar_data
+        .as_deref()
+        .and_then(|data| event_dates(data, timezone))
+        .ok_or_else(|| {
+            Error::CalDavProtocol(format!(
+                "legacy object {} has no parseable DTSTART; refusing to migrate it",
+                object.uid
+            ))
+        })?;
+    let name = object.name.clone();
+    if dates.end_exclusive.is_some_and(|end| end <= today) {
+        // Past-only legacy object: frozen forever, keep the calendar row.
+        plan.orphaned_state.push(StateObjectKey {
+            kind: object.kind,
+            object_id: object.object_id,
+        });
+        return Ok(());
+    }
+    if dates.start >= today {
+        // Future-only legacy object: member-day rows cover it from today on.
+        plan.legacy_deletes.push(PlannedLegacyDelete {
+            kind: object.kind,
+            object_id: object.object_id,
+            name,
+            uid: object.uid,
+            etag: object.live_etag,
+        });
+        return Ok(());
+    }
+    plan.legacy_truncations
+        .push(truncate_legacy(object, name, dates.start, today, dtstamp)?);
+    Ok(())
+}
+
+/// Re-renders a straddling legacy payload with `DTEND = today` (inclusive)
+/// and the bumped `SEQUENCE`, preserving all other properties.
+fn truncate_legacy(
+    object: RemoteObject,
+    name: String,
+    original_start: NaiveDate,
+    today: NaiveDate,
+    dtstamp: DateTime<Utc>,
+) -> Result<PlannedLegacyTruncate, Error> {
+    let calendar_data = object.calendar_data.clone().ok_or_else(|| {
+        Error::CalDavProtocol(format!("legacy object {name} has no calendar-data"))
+    })?;
+    let next_day = today
+        .checked_add_days(chrono::Days::new(1))
+        .ok_or_else(|| Error::CalendarPayload("today overflows the date range".to_owned()))?;
+    let sequence = object
+        .sequence
+        .ok_or_else(|| Error::CalendarPayload(format!("legacy object {name} has no SEQUENCE")))?;
+    let ics = crate::calendar::truncate_event_dates(
+        &calendar_data,
+        original_start,
+        next_day,
+        dtstamp,
+        sequence.saturating_add(1),
+    )
+    .map_err(Error::CalendarPayload)?;
+    Ok(PlannedLegacyTruncate {
+        kind: object.kind,
+        object_id: object.object_id,
+        name,
+        uid: object.uid,
+        etag: object.live_etag,
+        ics,
+    })
 }
 
 /// Renders a desired event's ICS in place (lazy serialization: only objects
@@ -203,14 +349,21 @@ fn resource_name_from_href(href: &str) -> &str {
     href.rsplit('/').next().unwrap_or(href)
 }
 
+/// The calendar date encoded in a member-day storage id (`"{user_id}:{YYYYMMDD}"`).
+fn member_day_object_date(object_id: &str) -> Option<chrono::NaiveDate> {
+    let date_part = object_id.split_once(':')?.1;
+    chrono::NaiveDate::parse_from_str(date_part, "%Y%m%d").ok()
+}
+
 #[cfg(test)]
 mod tests {
     use crate::{
         calendar::ColorPalette,
         domain::{Issue, Reference, TeamMember},
+        domain::{MemberDayProjection, build_member_day_projection, projection_window},
         nextcloud::multistatus::Resource,
         state::ManagedObject,
-        sync::planner::{PlanInput, plan_desired_events},
+        sync::planner::{PlanInput, plan_member_day_events},
     };
 
     use super::*;
@@ -223,6 +376,10 @@ mod tests {
         EntityTag::parse(&format!("\"{raw}\""))
             .map(Some)
             .expect("valid tag")
+    }
+
+    fn test_today() -> NaiveDate {
+        NaiveDate::from_ymd_opt(2026, 7, 25).expect("date")
     }
 
     fn test_dtstamp() -> chrono::DateTime<Utc> {
@@ -287,20 +444,26 @@ mod tests {
             issues: &[issue(issue_id, 24)],
             team: &[member(17)],
             in_progress_status_ids: &[3],
+            additional_calendar_status_ids: &[],
             today: NaiveDate::from_ymd_opt(2026, 7, 25).expect("date"),
+            calendar_days_ahead: 4,
+            timezone: chrono_tz::Tz::UTC,
             colors: &colors(),
             dtstamp: Utc
                 .with_ymd_and_hms(2026, 7, 13, 9, 0, 0)
                 .single()
                 .expect("ts"),
         };
-        let snapshot = crate::domain::calculate_workload(
+        let window = projection_window(input.today, input.calendar_days_ahead).expect("window");
+        let projection: MemberDayProjection = build_member_day_projection(
             input.issues,
             input.team,
             input.in_progress_status_ids,
-            input.today,
+            input.additional_calendar_status_ids,
+            window,
+            input.timezone,
         );
-        plan_desired_events(&input, &snapshot).expect("valid plan")
+        plan_member_day_events(&input, &projection).expect("valid plan")
     }
 
     fn state_row(name: &str, kind: &str, hash: &str) -> ManagedObject {
@@ -328,7 +491,16 @@ mod tests {
     fn empty_calendar_yields_creates_only() {
         let desired = desired_for(381);
         let desired_len = desired.len();
-        let plan = reconcile(SOURCE, desired, &[], &[], test_dtstamp()).expect("plan");
+        let plan = reconcile(
+            SOURCE,
+            desired,
+            &[],
+            &[],
+            test_today(),
+            chrono_tz::Tz::UTC,
+            test_dtstamp(),
+        )
+        .expect("plan");
         assert_eq!(plan.creates.len(), desired_len);
         assert!(plan.updates.is_empty());
         assert!(plan.deletes.is_empty());
@@ -342,7 +514,16 @@ mod tests {
             .map(|event| state_row(event.name(), event.kind().as_str(), &event.payload_hash))
             .collect();
         let desired_len = desired.len();
-        let plan = reconcile(SOURCE, desired, &[], &state, test_dtstamp()).expect("plan");
+        let plan = reconcile(
+            SOURCE,
+            desired,
+            &[],
+            &state,
+            test_today(),
+            chrono_tz::Tz::UTC,
+            test_dtstamp(),
+        )
+        .expect("plan");
         assert_eq!(plan.creates.len(), desired_len);
         assert_eq!(plan.orphaned_state.len(), desired_len);
     }
@@ -363,7 +544,16 @@ mod tests {
                 calendar_data: Some(owned_payload(&uid_of(event))),
             })
             .collect();
-        let plan = reconcile(SOURCE, desired, &current, &state, test_dtstamp()).expect("plan");
+        let plan = reconcile(
+            SOURCE,
+            desired,
+            &current,
+            &state,
+            test_today(),
+            chrono_tz::Tz::UTC,
+            test_dtstamp(),
+        )
+        .expect("plan");
         assert!(plan.creates.is_empty());
         assert!(plan.updates.is_empty());
         assert!(plan.deletes.is_empty());
@@ -386,7 +576,16 @@ mod tests {
                 calendar_data: Some(owned_payload(&uid_of(event))),
             })
             .collect();
-        let plan = reconcile(SOURCE, desired, &current, &state, test_dtstamp()).expect("plan");
+        let plan = reconcile(
+            SOURCE,
+            desired,
+            &current,
+            &state,
+            test_today(),
+            chrono_tz::Tz::UTC,
+            test_dtstamp(),
+        )
+        .expect("plan");
         assert_eq!(plan.updates.len(), desired_len);
         assert!(plan.creates.is_empty());
         assert!(plan.updates.iter().all(|update| {
@@ -398,7 +597,16 @@ mod tests {
     fn stale_state_object_is_deleted() {
         let desired: Vec<DesiredEvent> = vec![];
         let state = vec![state_row("rm-alt-orchestra-issue-381.ics", "task", "hash")];
-        let plan = reconcile(SOURCE, desired, &[], &state, test_dtstamp()).expect("plan");
+        let plan = reconcile(
+            SOURCE,
+            desired,
+            &[],
+            &state,
+            test_today(),
+            chrono_tz::Tz::UTC,
+            test_dtstamp(),
+        )
+        .expect("plan");
         assert!(plan.deletes.is_empty());
         assert_eq!(plan.orphaned_state[0].object_id, "381");
     }
@@ -409,21 +617,36 @@ mod tests {
         // it must be re-written (update), never deleted blindly.
         let desired = desired_for(381);
         let current = vec![Resource {
-            href: "/remote.php/dav/calendars/x/team/rm-alt-orchestra-issue-381.ics".into(),
+            href: "/remote.php/dav/calendars/x/team/rm-alt-orchestra-member-day-17-20260725.ics"
+                .into(),
             etag: test_etag("live"),
             content_type: None,
             calendar_data: Some(owned_payload(&format!(
-                "rm-{SOURCE}-issue-381@redmine-nextcloud-sync"
+                "rm-{SOURCE}-member-day-17-20260725@redmine-nextcloud-sync"
             ))),
         }];
-        let plan = reconcile(SOURCE, desired, &current, &[], test_dtstamp()).expect("plan");
-        // The task is present in the calendar -> update, not create; summary is new.
+        let plan = reconcile(
+            SOURCE,
+            desired,
+            &current,
+            &[],
+            test_today(),
+            chrono_tz::Tz::UTC,
+            test_dtstamp(),
+        )
+        .expect("plan");
+        // The member day is present in the calendar -> update, not create.
         assert!(
             plan.updates
                 .iter()
-                .any(|u| u.event.desired.object_id() == "381")
+                .any(|u| u.event.desired.object_id() == "17:20260725")
         );
-        assert!(!plan.creates.iter().any(|c| c.desired.object_id() == "381"));
+        assert!(
+            !plan
+                .creates
+                .iter()
+                .any(|c| c.desired.object_id() == "17:20260725")
+        );
     }
 
     #[test]
@@ -435,7 +658,16 @@ mod tests {
             content_type: None,
             calendar_data: None,
         };
-        let plan = reconcile(SOURCE, desired, &[foreign], &[], test_dtstamp()).expect("plan");
+        let plan = reconcile(
+            SOURCE,
+            desired,
+            &[foreign],
+            &[],
+            test_today(),
+            chrono_tz::Tz::UTC,
+            test_dtstamp(),
+        )
+        .expect("plan");
         assert!(plan.deletes.is_empty());
     }
 
@@ -448,7 +680,16 @@ mod tests {
             content_type: None,
             calendar_data: None,
         };
-        let plan = reconcile(SOURCE, desired, &[other], &[], test_dtstamp()).expect("plan");
+        let plan = reconcile(
+            SOURCE,
+            desired,
+            &[other],
+            &[],
+            test_today(),
+            chrono_tz::Tz::UTC,
+            test_dtstamp(),
+        )
+        .expect("plan");
         assert!(plan.deletes.is_empty());
     }
 
@@ -471,7 +712,16 @@ mod tests {
                 calendar_data: Some(owned_payload(&uid_of(event))),
             })
             .collect();
-        let plan = reconcile(SOURCE, desired, &current, &state, test_dtstamp()).expect("plan");
+        let plan = reconcile(
+            SOURCE,
+            desired,
+            &current,
+            &state,
+            test_today(),
+            chrono_tz::Tz::UTC,
+            test_dtstamp(),
+        )
+        .expect("plan");
         assert!(plan.creates.is_empty());
         assert_eq!(plan.updates.len(), state.len());
     }
@@ -494,7 +744,15 @@ mod tests {
             content_type: None,
             calendar_data: Some("BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:rm-alt-orchestra-issue-381@redmine-nextcloud-sync\r\nSEQUENCE:0\r\nEND:VEVENT\r\nEND:VCALENDAR".into()),
         }];
-        let result = reconcile(SOURCE, desired, &current, &[], test_dtstamp());
+        let result = reconcile(
+            SOURCE,
+            desired,
+            &current,
+            &[],
+            test_today(),
+            chrono_tz::Tz::UTC,
+            test_dtstamp(),
+        );
         assert!(
             matches!(result, Err(Error::OwnershipConflict { .. })),
             "expected OwnershipConflict, got {result:?}"
@@ -514,7 +772,15 @@ mod tests {
                 "rm-{SOURCE}-issue-999@redmine-nextcloud-sync"
             ))),
         }];
-        let result = reconcile(SOURCE, desired, &current, &[], test_dtstamp());
+        let result = reconcile(
+            SOURCE,
+            desired,
+            &current,
+            &[],
+            test_today(),
+            chrono_tz::Tz::UTC,
+            test_dtstamp(),
+        );
         assert!(
             matches!(result, Err(Error::OwnershipConflict { .. })),
             "expected OwnershipConflict, got {result:?}"
@@ -531,26 +797,237 @@ mod tests {
                 "rm-{SOURCE}-issue-999@redmine-nextcloud-sync"
             ))),
         }];
-        let result = reconcile(SOURCE, vec![], &current, &[], test_dtstamp());
+        let result = reconcile(
+            SOURCE,
+            vec![],
+            &current,
+            &[],
+            test_today(),
+            chrono_tz::Tz::UTC,
+            test_dtstamp(),
+        );
         assert!(matches!(result, Err(Error::OwnershipConflict { .. })));
     }
 
     #[test]
     fn trailing_garbage_name_is_never_touched() {
-        // `rm-alt-orchestra-issue-381-copy.ics` is not a canonical managed name:
-        // it must be ignored entirely (no update, no delete). The real task
-        // event 381 is desired and absent from the calendar, so it is created;
-        // the garbage object itself is never touched.
+        // `rm-alt-orchestra-member-day-17-20260725-copy.ics` is not a canonical
+        // managed name: it must be ignored entirely (no update, no delete). The
+        // real member day is desired and absent from the calendar, so it is
+        // created; the garbage object itself is never touched.
         let desired = desired_for(381);
         let garbage = Resource {
-            href: "/remote.php/dav/calendars/x/team/rm-alt-orchestra-issue-381-copy.ics".into(),
+            href:
+                "/remote.php/dav/calendars/x/team/rm-alt-orchestra-member-day-17-20260725-copy.ics"
+                    .into(),
             etag: test_etag("g"),
             content_type: None,
             calendar_data: None,
         };
-        let plan = reconcile(SOURCE, desired, &[garbage], &[], test_dtstamp()).expect("plan");
+        let plan = reconcile(
+            SOURCE,
+            desired,
+            &[garbage],
+            &[],
+            test_today(),
+            chrono_tz::Tz::UTC,
+            test_dtstamp(),
+        )
+        .expect("plan");
         assert!(plan.deletes.is_empty());
         assert!(plan.updates.is_empty());
-        assert!(plan.creates.iter().any(|c| c.desired.object_id() == "381"));
+        assert!(
+            plan.creates
+                .iter()
+                .any(|c| c.desired.object_id() == "17:20260725")
+        );
+    }
+
+    #[test]
+    fn past_member_day_is_frozen_and_untouched() {
+        // A past member day (date < today) is immutable forever: it is never
+        // updated, deleted or re-created, even without a state row.
+        let desired = desired_for(381);
+        let past = Resource {
+            href: "/remote.php/dav/calendars/x/team/rm-alt-orchestra-member-day-17-20260724.ics"
+                .into(),
+            etag: test_etag("live"),
+            content_type: None,
+            calendar_data: Some(owned_payload(&format!(
+                "rm-{SOURCE}-member-day-17-20260724@redmine-nextcloud-sync"
+            ))),
+        };
+        let plan = reconcile(
+            SOURCE,
+            desired.clone(),
+            &[past],
+            &[],
+            test_today(),
+            chrono_tz::Tz::UTC,
+            test_dtstamp(),
+        )
+        .expect("plan");
+        assert!(plan.deletes.is_empty());
+        assert!(plan.updates.is_empty());
+        assert!(
+            !plan
+                .creates
+                .iter()
+                .any(|c| c.desired.object_id() == "17:20260724")
+        );
+
+        // A past member day state row is stale metadata, not a deletion request.
+        let state = vec![state_row(
+            "rm-alt-orchestra-member-day-17-20260724.ics",
+            "member_day",
+            "hash",
+        )];
+        let plan = reconcile(
+            SOURCE,
+            desired,
+            &[],
+            &state,
+            test_today(),
+            chrono_tz::Tz::UTC,
+            test_dtstamp(),
+        )
+        .expect("plan");
+        assert!(plan.deletes.is_empty());
+        assert_eq!(plan.orphaned_state.len(), 1);
+    }
+
+    /// A legacy task event whose range ends before today is frozen past
+    /// history: never updated, deleted or re-created.
+    #[test]
+    fn legacy_past_only_object_is_frozen() {
+        let desired = desired_for(381);
+        let past_task = Resource {
+            href: "/remote.php/dav/calendars/x/team/rm-alt-orchestra-issue-381.ics".into(),
+            etag: test_etag("live"),
+            content_type: None,
+            calendar_data: Some(
+                "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:rm-alt-orchestra-issue-381@redmine-nextcloud-sync\r\nDTSTART;VALUE=DATE:20260701\r\nDTEND;VALUE=DATE:20260725\r\nSEQUENCE:3\r\nX-SYNC-OWNER:redmine-nextcloud-sync\r\nX-REDMINE-SOURCE-ID:alt-orchestra\r\nEND:VEVENT\r\nEND:VCALENDAR".into(),
+            ),
+        };
+        let plan = reconcile(
+            SOURCE,
+            desired,
+            &[past_task],
+            &[],
+            test_today(),
+            chrono_tz::Tz::UTC,
+            test_dtstamp(),
+        )
+        .expect("plan");
+        assert!(plan.deletes.is_empty());
+        assert!(plan.updates.is_empty());
+        assert!(plan.legacy_truncations.is_empty());
+        assert!(plan.legacy_deletes.is_empty());
+    }
+
+    /// A legacy task event fully in the future is deleted on cutover: member-day
+    /// rows replace it from today onward.
+    #[test]
+    fn legacy_future_only_object_is_deleted() {
+        let desired = desired_for(381);
+        let future_task = Resource {
+            href: "/remote.php/dav/calendars/x/team/rm-alt-orchestra-issue-400.ics".into(),
+            etag: test_etag("live"),
+            content_type: None,
+            calendar_data: Some(
+                "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:rm-alt-orchestra-issue-400@redmine-nextcloud-sync\r\nDTSTART;VALUE=DATE:20260725\r\nDTEND;VALUE=DATE:20260815\r\nSEQUENCE:3\r\nX-SYNC-OWNER:redmine-nextcloud-sync\r\nX-REDMINE-SOURCE-ID:alt-orchestra\r\nEND:VEVENT\r\nEND:VCALENDAR".into(),
+            ),
+        };
+        let plan = reconcile(
+            SOURCE,
+            desired,
+            &[future_task],
+            &[],
+            test_today(),
+            chrono_tz::Tz::UTC,
+            test_dtstamp(),
+        )
+        .expect("plan");
+        assert_eq!(plan.legacy_deletes.len(), 1);
+        assert_eq!(plan.legacy_deletes[0].object_id, "400");
+        assert!(plan.deletes.is_empty());
+    }
+
+    /// A legacy task event straddling today is truncated once: `DTEND` becomes
+    /// today (inclusive), the sequence bumps, identity and ownership survive.
+    #[test]
+    fn legacy_crossing_object_is_truncated_to_today() {
+        let desired = desired_for(381);
+        let crossing_task = Resource {
+            href: "/remote.php/dav/calendars/x/team/rm-alt-orchestra-issue-402.ics".into(),
+            etag: test_etag("live"),
+            content_type: None,
+            calendar_data: Some(
+                "BEGIN:VCALENDAR\r\nPRODID:-//x//y//EN\r\nBEGIN:VEVENT\r\nUID:rm-alt-orchestra-issue-402@redmine-nextcloud-sync\r\nDTSTART;VALUE=DATE:20260720\r\nDTEND;VALUE=DATE:20260815\r\nSUMMARY:[Ivan] RM#402 high load (3)\r\nSEQUENCE:3\r\nLAST-MODIFIED:20260720T090000Z\r\nX-SYNC-OWNER:redmine-nextcloud-sync\r\nX-REDMINE-SOURCE-ID:alt-orchestra\r\nEND:VEVENT\r\nEND:VCALENDAR".into(),
+            ),
+        };
+        let plan = reconcile(
+            SOURCE,
+            desired,
+            &[crossing_task],
+            &[],
+            test_today(),
+            chrono_tz::Tz::UTC,
+            test_dtstamp(),
+        )
+        .expect("plan");
+        assert_eq!(plan.legacy_truncations.len(), 1);
+        let truncation = &plan.legacy_truncations[0];
+        assert_eq!(truncation.object_id, "402");
+        // The PUT body carries the truncated end date (today, inclusive) and
+        // the bumped sequence.
+        assert!(truncation.ics.contains("DTSTART;VALUE=DATE:20260720"));
+        // today (2026-07-25) inclusive -> DTEND is the exclusive next day.
+        assert!(truncation.ics.contains("DTEND;VALUE=DATE:20260726"));
+        assert!(truncation.ics.contains("SEQUENCE:4\r\n"));
+        assert!(
+            truncation
+                .ics
+                .contains("UID:rm-alt-orchestra-issue-402@redmine-nextcloud-sync")
+        );
+        assert!(
+            truncation
+                .ics
+                .contains("X-SYNC-OWNER:redmine-nextcloud-sync")
+        );
+        assert!(truncation.ics.contains("X-REDMINE-SOURCE-ID:alt-orchestra"));
+        assert!(
+            truncation
+                .ics
+                .contains("SUMMARY:[Ivan] RM#402 high load (3)")
+        );
+        // Nothing else is deleted or updated.
+        assert!(plan.deletes.is_empty());
+        assert!(plan.updates.is_empty());
+    }
+
+    /// A legacy object whose ownership markers were stripped is a conflict, not
+    /// a deletion: the service never touches objects it cannot prove its own.
+    #[test]
+    fn legacy_unowned_object_is_a_conflict() {
+        let desired = desired_for(381);
+        let unowned_task = Resource {
+            href: "/remote.php/dav/calendars/x/team/rm-alt-orchestra-issue-404.ics".into(),
+            etag: test_etag("live"),
+            content_type: None,
+            calendar_data: Some(
+                "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:rm-alt-orchestra-issue-404@redmine-nextcloud-sync\r\nDTSTART;VALUE=DATE:20260725\r\nDTEND;VALUE=DATE:20260815\r\nSEQUENCE:3\r\nEND:VEVENT\r\nEND:VCALENDAR".into(),
+            ),
+        };
+        let result = reconcile(
+            SOURCE,
+            desired,
+            &[unowned_task],
+            &[],
+            test_today(),
+            chrono_tz::Tz::UTC,
+            test_dtstamp(),
+        );
+        assert!(matches!(result, Err(Error::OwnershipConflict { .. })));
     }
 }

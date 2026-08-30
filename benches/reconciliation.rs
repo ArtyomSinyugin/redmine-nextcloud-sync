@@ -8,9 +8,10 @@ use url::Url;
 use redmine_nextcloud_sync::{
     calendar::ColorPalette,
     domain::{Issue, Reference, TeamMember},
+    domain::{build_member_day_projection, projection_window},
     nextcloud::{EntityTag, multistatus::Resource},
     state::ManagedObject,
-    sync::{PlanInput, plan_desired_events, reconcile},
+    sync::{PlanInput, plan_member_day_events, reconcile},
 };
 
 const SOURCE: &str = "alt-orchestra";
@@ -75,20 +76,26 @@ fn run_reconciliation(count: usize) {
         issues: &issues,
         team: &team,
         in_progress_status_ids: &[3],
+        additional_calendar_status_ids: &[],
         today: NaiveDate::from_ymd_opt(2026, 7, 25).expect("date"),
+        calendar_days_ahead: 4,
+        timezone: chrono_tz::Tz::UTC,
         colors: &colors(),
         dtstamp: Utc
             .with_ymd_and_hms(2026, 7, 13, 9, 0, 0)
             .single()
             .expect("timestamp"),
     };
-    let snapshot = redmine_nextcloud_sync::domain::calculate_workload(
+    let window = projection_window(input.today, input.calendar_days_ahead).expect("window");
+    let projection = build_member_day_projection(
         &issues,
         &team,
         input.in_progress_status_ids,
-        input.today,
+        input.additional_calendar_status_ids,
+        window,
+        input.timezone,
     );
-    let desired = plan_desired_events(&input, &snapshot).expect("valid plan");
+    let desired = plan_member_day_events(&input, &projection).expect("valid plan");
 
     // Second run: identical state -> no-op path (the hot case in production).
     let current: Vec<Resource> = desired
@@ -123,6 +130,8 @@ fn run_reconciliation(count: usize) {
             desired,
             &current,
             &state,
+            NaiveDate::from_ymd_opt(2026, 7, 25).expect("date"),
+            chrono_tz::Tz::UTC,
             Utc.with_ymd_and_hms(2026, 7, 13, 9, 0, 0)
                 .single()
                 .expect("ts"),

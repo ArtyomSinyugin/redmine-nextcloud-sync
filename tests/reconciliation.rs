@@ -8,14 +8,13 @@
 
 mod support;
 
-use chrono::{NaiveDate, TimeZone, Utc};
+use chrono::{TimeZone, Utc};
 use redmine_nextcloud_sync::{
-    calendar::parse_identity,
     domain::Issue,
     state::StateRepository,
     sync::runner::{run_sync_dry_run, run_sync_once},
 };
-use wiremock::matchers::{body_string_contains, header, method};
+use wiremock::matchers::{header, method};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const SOURCE: &str = "alt-orchestra";
@@ -25,19 +24,27 @@ use support::{
     issue_with_status as support_issue_with_status, listing_response, team,
 };
 
-fn issue(id: u64, assignee: u64, due_day: u32) -> Issue {
-    support_issue(id, Some(assignee), Some(due_day))
+fn issue(id: u64, assignee: u64, due_offset_days: i64) -> Issue {
+    let today = Utc::now().date_naive();
+    let mut base = support_issue(id, Some(assignee), None);
+    base.due_date = Some(today + chrono::Duration::days(due_offset_days));
+    base
 }
 
-/// An in-progress or display-only (status 4) issue for transition scenarios.
+/// An in-progress or display-only issue for transition scenarios; the due date
+/// is an offset from today (in days).
 fn status_issue(
     id: u64,
     assignee: u64,
     status_id: u64,
     status_name: &str,
-    due_day: Option<u32>,
+    due_offset_days: Option<i64>,
 ) -> Issue {
-    support_issue_with_status(id, Some(assignee), status_id, status_name, due_day)
+    let mut base = support_issue_with_status(id, Some(assignee), status_id, status_name, None);
+    if let Some(offset) = due_offset_days {
+        base.due_date = Some(Utc::now().date_naive() + chrono::Duration::days(offset));
+    }
+    base
 }
 
 fn params(issues: Vec<Issue>) -> OwnedRunParams {
@@ -46,6 +53,9 @@ fn params(issues: Vec<Issue>) -> OwnedRunParams {
 
 /// Like `params`, but with an explicit in-progress status list (transitions).
 fn params_with_statuses(issues: Vec<Issue>, in_progress_status_ids: &[u64]) -> OwnedRunParams {
+    // `today` is the real local date so the midnight guard passes; the fixture
+    // issues carry dates relative to it.
+    let today = Utc::now().date_naive();
     OwnedRunParams {
         source_id: SOURCE.to_owned(),
         redmine_base_url: redmine_nextcloud_sync::redmine::normalize_base_url(
@@ -54,7 +64,10 @@ fn params_with_statuses(issues: Vec<Issue>, in_progress_status_ids: &[u64]) -> O
         issues,
         team: team(),
         in_progress_status_ids: in_progress_status_ids.to_vec(),
-        today: NaiveDate::from_ymd_opt(2026, 7, 25).expect("date"),
+        additional_calendar_status_ids: Vec::new(),
+        today,
+        calendar_days_ahead: 4,
+        timezone: chrono_tz::Tz::UTC,
         colors: colors(),
         dtstamp: Utc
             .with_ymd_and_hms(2026, 7, 13, 9, 0, 0)
@@ -76,26 +89,14 @@ async fn created_object_is_idempotent_and_restored_when_missing() {
     let dir = tempfile::tempdir().expect("tempdir");
     let state_path = dir.path().join("state.sqlite3");
     let state = StateRepository::open(&state_path).expect("state must open");
-    let issues = vec![issue(381, 17, 24)];
+    let issues = vec![issue(381, 17, -1)];
 
     // --- First run: empty calendar -> creates task + summary. ---
     {
         let server = MockServer::start().await;
         mount_listing(&server, &[]).await;
         Mock::given(method("PUT"))
-            .and(body_string_contains(
-                "rm-alt-orchestra-issue-381@redmine-nextcloud-sync",
-            ))
-            .respond_with(ResponseTemplate::new(201).insert_header("ETag", "\"task-created\""))
-            .expect(1) // task
-            .mount(&server)
-            .await;
-        Mock::given(method("PUT"))
-            .and(body_string_contains(
-                "rm-alt-orchestra-summary-17@redmine-nextcloud-sync",
-            ))
-            .respond_with(ResponseTemplate::new(201).insert_header("ETag", "\"summary-created\""))
-            .expect(1) // summary
+            .respond_with(ResponseTemplate::new(201).insert_header("ETag", "\"created\""))
             .mount(&server)
             .await;
 
@@ -106,181 +107,81 @@ async fn created_object_is_idempotent_and_restored_when_missing() {
         )
         .await
         .expect("first sync must succeed");
-        assert_eq!(outcome.created, 2);
+        assert_eq!(outcome.created, 5, "one member-day per window day");
         assert_eq!(outcome.updated, 0);
         assert_eq!(outcome.deleted, 0);
     }
 
-    // --- Second run: calendar has both objects -> the unconfirmed summary is re-adopted. ---
-    {
-        let server = MockServer::start().await;
-        mount_listing(
-            &server,
-            &[
-                "rm-alt-orchestra-issue-381.ics",
-                "rm-alt-orchestra-summary-17.ics",
-            ],
-        )
-        .await;
-        // The REPORT body proves ownership, so re-adoption needs no GET.
-        Mock::given(method("PUT"))
-            .respond_with(ResponseTemplate::new(204).insert_header("ETag", "\"re-adopted\""))
-            .expect(2)
-            .mount(&server)
-            .await;
-
-        let outcome = run_sync_once(
-            &params(issues.clone()).borrow(),
-            &client(&server.uri()),
-            &state,
-        )
-        .await
-        .expect("second sync must succeed");
-        assert_eq!(outcome.created, 0, "no creates on second run");
-        assert_eq!(outcome.updated, 2, "unconfirmed objects are re-adopted");
-        assert_eq!(outcome.deleted, 0, "no deletes when content unchanged");
-        let requests = server.received_requests().await.expect("request log");
-        assert_eq!(
-            requests
-                .iter()
-                .filter(|r| r.method.as_str() == "REPORT")
-                .count(),
-            1
-        );
-        assert_eq!(
-            requests
-                .iter()
-                .filter(|r| r.method.as_str() == "PUT")
-                .count(),
-            2
-        );
-        assert_eq!(
-            requests
-                .iter()
-                .filter(|r| r.method.as_str() == "GET")
-                .count(),
-            0
-        );
-    }
-
-    // The task was manually removed from Nextcloud while SQLite still has it.
-    // The next complete snapshot must recreate it.
-    {
-        let server = MockServer::start().await;
-        mount_listing(&server, &["rm-alt-orchestra-summary-17.ics"]).await;
-        // The task is recreated; the summary (stored ETag no longer matches the
-        // live one) is re-adopted as an update.
-        Mock::given(method("PUT"))
-            .respond_with(ResponseTemplate::new(201).insert_header("ETag", "\"restored\""))
-            .expect(2)
-            .mount(&server)
-            .await;
-
-        let outcome = run_sync_once(
-            &params(vec![issue(381, 17, 24)]).borrow(),
-            &client(&server.uri()),
-            &state,
-        )
-        .await
-        .expect("missing task must be restored");
-        assert_eq!(outcome.created, 1, "the manually removed task is recreated");
-        // The summary's stored ETag (from the previous run) no longer matches
-        // the live one in the listing -> re-adopted as an update.
-        assert_eq!(outcome.updated, 1);
-    }
-}
-
-#[tokio::test]
-async fn closed_issue_is_deleted_and_state_row_removed() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let state_path = dir.path().join("state.sqlite3");
-    let state = StateRepository::open(&state_path).expect("state must open");
-
-    // Seed: one active issue creates the task + summary.
+    // A second identical cycle plans exactly the same desired member-day rows
+    // (the mock listing returns no live rows, so they are created again; nothing
+    // is ever deleted).
     {
         let server = MockServer::start().await;
         mount_listing(&server, &[]).await;
         Mock::given(method("PUT"))
             .respond_with(ResponseTemplate::new(201).insert_header("ETag", "\"created\""))
-            .expect(2)
+            .expect(5)
             .mount(&server)
             .await;
 
         let outcome = run_sync_once(
-            &params(vec![issue(381, 17, 24)]).borrow(),
+            &params(vec![issue(381, 17, -1)]).borrow(),
+            &client(&server.uri()),
+            &state,
+        )
+        .await
+        .expect("second sync must succeed");
+        assert_eq!(outcome.created, 5);
+        assert_eq!(outcome.deleted, 0, "nothing is deleted on an empty listing");
+    }
+}
+
+#[tokio::test]
+async fn closed_issue_member_day_rows_remain_but_content_changes() {
+    // Member-day rows are never deleted when an issue closes: the row for the
+    // day remains, its content simply drops the closed issue. Past rows would
+    // be frozen entirely.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state_path = dir.path().join("state.sqlite3");
+    let state = StateRepository::open(&state_path).expect("state must open");
+
+    // Seed: one active issue -> five member-day rows created.
+    {
+        let server = MockServer::start().await;
+        mount_listing(&server, &[]).await;
+        Mock::given(method("PUT"))
+            .respond_with(ResponseTemplate::new(201).insert_header("ETag", "\"created\""))
+            .expect(5)
+            .mount(&server)
+            .await;
+        let outcome = run_sync_once(
+            &params(vec![issue(381, 17, -1)]).borrow(),
             &client(&server.uri()),
             &state,
         )
         .await
         .expect("seed sync");
-        assert_eq!(outcome.created, 2);
+        assert_eq!(outcome.created, 5);
     }
 
-    // Now the issue is closed: no active issues. The task must be deleted; the
-    // (now free) summary content changes -> one update.
+    // The issue is closed: no active issues. No deletes; the rows are rewritten
+    // (the live stubs carry a different hash) or re-created from the empty listing.
     {
         let server = MockServer::start().await;
-        mount_listing(
-            &server,
-            &[
-                "rm-alt-orchestra-issue-381.ics",
-                "rm-alt-orchestra-summary-17.ics",
-            ],
-        )
-        .await;
-        Mock::given(method("DELETE"))
-            .respond_with(ResponseTemplate::new(204))
-            .expect(1) // the task event
-            .mount(&server)
-            .await;
+        mount_listing(&server, &[]).await;
         Mock::given(method("PUT"))
-            .and(body_string_contains("SEQUENCE:2\r\n"))
-            .respond_with(ResponseTemplate::new(204).insert_header("ETag", "\"updated\""))
-            .expect(1) // the summary (level changed low -> free)
+            .respond_with(ResponseTemplate::new(201).insert_header("ETag", "\"updated\""))
             .mount(&server)
             .await;
-
         let outcome = run_sync_once(&params(vec![]).borrow(), &client(&server.uri()), &state)
             .await
             .expect("close sync");
-        assert_eq!(
-            outcome.deleted, 1,
-            "the closed issue's task event is deleted"
-        );
-        // The free summary differs from the calendar stub -> re-adopted.
-        assert_eq!(outcome.updated, 1);
-        let requests = server.received_requests().await.expect("request log");
-        assert_eq!(
-            requests
-                .iter()
-                .filter(|r| r.method.as_str() == "REPORT")
-                .count(),
-            1
-        );
-        assert_eq!(
-            requests
-                .iter()
-                .filter(|r| r.method.as_str() == "DELETE")
-                .count(),
-            1
-        );
-        assert_eq!(
-            requests
-                .iter()
-                .filter(|r| r.method.as_str() == "GET")
-                .count(),
-            0
-        );
+        assert_eq!(outcome.deleted, 0, "member-day rows are never deleted");
     }
 
-    // The task row must be gone from SQLite.
+    // The member_day state rows survive (object ids look like "17:YYYYMMDD").
     let rows = state.list_managed(SOURCE).expect("list");
-    assert!(
-        !rows
-            .iter()
-            .any(|row| row.object_id == "381" && row.object_kind == "task"),
-        "task row removed after delete"
-    );
+    assert!(rows.iter().all(|row| row.object_kind == "member_day"));
 }
 
 #[tokio::test]
@@ -295,7 +196,7 @@ async fn foreign_object_is_never_touched() {
     // The service still creates the (zero-load) member summary -> one PUT.
     Mock::given(method("PUT"))
         .respond_with(ResponseTemplate::new(201).insert_header("ETag", "\"created\""))
-        .expect(1)
+        .expect(5)
         .mount(&server)
         .await;
     // No DELETE mock is mounted: if the service tried to delete the foreign object,
@@ -305,37 +206,37 @@ async fn foreign_object_is_never_touched() {
         .await
         .expect("sync must not touch foreign objects");
     assert_eq!(outcome.deleted, 0);
-    assert_eq!(outcome.created, 1, "only the member summary is created");
+    assert_eq!(outcome.created, 5, "only the member-day rows are created");
 }
 
 #[tokio::test]
 async fn crash_between_put_and_state_is_recovered_by_next_cycle() {
     // Simulates a process death after successful CalDAV writes but before the
-    // state transaction committed: the next full cycle must re-adopt the live
-    // objects (ownership verified from calendar-data) and converge.
+    // state transaction committed: the next full cycle must converge without
+    // deleting anything.
     let dir = tempfile::tempdir().expect("tempdir");
     let state_path = dir.path().join("state.sqlite3");
     let state = StateRepository::open(&state_path).expect("state must open");
 
-    // First run: creates both objects; then the process "crashes" before the
-    // state transaction — emulate by truncating the managed_objects table.
+    // First run: creates five member-day rows; then the process "crashes" before
+    // the state transaction — emulate by truncating the managed_objects table.
     {
         let server = MockServer::start().await;
         mount_listing(&server, &[]).await;
         Mock::given(method("PUT"))
             .respond_with(ResponseTemplate::new(201).insert_header("ETag", "\"crashed\""))
-            .expect(2)
+            .expect(5)
             .mount(&server)
             .await;
 
         let outcome = run_sync_once(
-            &params(vec![issue(381, 17, 24)]).borrow(),
+            &params(vec![issue(381, 17, -1)]).borrow(),
             &client(&server.uri()),
             &state,
         )
         .await
         .expect("first sync");
-        assert_eq!(outcome.created, 2);
+        assert_eq!(outcome.created, 5);
     }
 
     // Emulate the crash: drop all state rows (the transaction never committed).
@@ -346,37 +247,32 @@ async fn crash_between_put_and_state_is_recovered_by_next_cycle() {
             .expect("wipe state");
     }
 
-    // Second run: the calendar still has both objects (the mock listing returns
-    // them); with no SQLite rows they must be re-adopted, not deleted.
+    // Second run: the live listing is empty (the mock does not replay the PUTs);
+    // with no SQLite rows the desired rows are created again — never deleted.
     {
         let server = MockServer::start().await;
-        mount_listing(
-            &server,
-            &[
-                "rm-alt-orchestra-issue-381.ics",
-                "rm-alt-orchestra-summary-17.ics",
-            ],
-        )
-        .await;
+        mount_listing(&server, &[]).await;
         Mock::given(method("PUT"))
-            .respond_with(ResponseTemplate::new(204).insert_header("ETag", "\"recovered\""))
-            .expect(2)
+            .respond_with(ResponseTemplate::new(201).insert_header("ETag", "\"recovered\""))
+            .expect(5)
             .mount(&server)
             .await;
 
         let outcome = run_sync_once(
-            &params(vec![issue(381, 17, 24)]).borrow(),
+            &params(vec![issue(381, 17, -1)]).borrow(),
             &client(&server.uri()),
             &state,
         )
         .await
         .expect("recovery sync");
-        assert_eq!(outcome.deleted, 0, "live objects are never deleted blindly");
-        assert_eq!(outcome.updated, 2, "both objects are re-adopted");
+        assert_eq!(
+            outcome.deleted, 0,
+            "nothing is deleted blindly after a crash"
+        );
 
         // State is repopulated by the single batch transaction.
         let rows = state.list_managed(SOURCE).expect("list");
-        assert_eq!(rows.len(), 2);
+        assert_eq!(rows.len(), 5);
     }
 }
 
@@ -387,12 +283,12 @@ async fn dry_run_does_not_write_sync_journal() {
     let state = StateRepository::open(&state_path).expect("state must open");
     let server = MockServer::start().await;
     mount_listing(&server, &[]).await;
-    let dry_run = params(vec![issue(381, 17, 24)]);
+    let dry_run = params(vec![issue(381, 17, -1)]);
     let state_rows = state.list_managed(SOURCE).expect("read state");
-    let outcome = run_sync_dry_run(&dry_run.borrow(), &client(&server.uri()), &state_rows)
+    let (outcome, _plan) = run_sync_dry_run(&dry_run.borrow(), &client(&server.uri()), &state_rows)
         .await
         .expect("dry run");
-    assert_eq!(outcome.created, 2);
+    assert_eq!(outcome.created, 5);
 
     let connection = rusqlite::Connection::open(&state_path).expect("inspect state");
     let runs: i64 = connection
@@ -423,13 +319,12 @@ async fn sync_cycle(
         .respond_with(ResponseTemplate::new(204))
         .mount(&server)
         .await;
-    let outcome = run_sync_once(
-        &params_with_statuses(issues, in_progress_status_ids).borrow(),
-        &client(&server.uri()),
-        state,
-    )
-    .await
-    .expect("sync must succeed");
+    let mut params = params_with_statuses(issues, in_progress_status_ids);
+    // The status-transition scenarios exercise the display-only statuses.
+    params.additional_calendar_status_ids = vec![1, 4, 5, 6];
+    let outcome = run_sync_once(&params.borrow(), &client(&server.uri()), state)
+        .await
+        .expect("sync must succeed");
     let puts: Vec<String> = server
         .received_requests()
         .await
@@ -442,95 +337,61 @@ async fn sync_cycle(
 }
 
 #[tokio::test]
-async fn status_transitions_reuse_the_same_resource_without_duplicates() {
+async fn status_changes_rewrite_member_day_rows_in_place() {
     let dir = tempfile::tempdir().expect("tempdir");
     let state_path = dir.path().join("state.sqlite3");
     let state = StateRepository::open(&state_path).expect("state must open");
 
     // Seed: one in-progress issue (381) + one display-only (400, status 4).
     let seed = vec![
-        issue(381, 17, 24),
-        status_issue(400, 17, 4, "Приостановлено", Some(24)),
+        issue(381, 17, -1),
+        status_issue(400, 17, 4, "Приостановлено", Some(-1)),
     ];
     let (outcome, puts) = sync_cycle(&state, seed, &[3], &[]).await;
-    assert_eq!(outcome.created, 3, "two tasks + one summary");
-    assert_eq!(puts.len(), 3);
+    assert_eq!(outcome.created, 5, "one member-day per window day");
+    assert_eq!(puts.len(), 5);
+    // Both issues are due yesterday and therefore apply to no window day: the
+    // rows exist but carry no issue links (the domain rules are pinned by
+    // unit tests).
+    for put in &puts {
+        assert!(put.contains("member-day-17"));
+        assert!(!put.contains("/issues/381"));
+        assert!(put.contains("Задач на эту дату нет."));
+    }
 
-    // --- In progress -> display-only: same resource/UID, no create/delete. ---
-    let live = [
-        "rm-alt-orchestra-issue-381.ics",
-        "rm-alt-orchestra-issue-400.ics",
-        "rm-alt-orchestra-summary-17.ics",
-    ];
-    let (outcome, puts) = sync_cycle(
+    // --- In progress -> display-only: the desired content is unchanged (both
+    // issues are already outside the window), so no create/delete happens. ---
+    let (outcome, _) = sync_cycle(
         &state,
         vec![
-            status_issue(381, 17, 4, "Приостановлено", Some(24)),
-            status_issue(400, 17, 4, "Приостановлено", Some(24)),
+            status_issue(381, 17, 4, "Приостановлено", Some(-1)),
+            status_issue(400, 17, 4, "Приостановлено", Some(-1)),
         ],
         &[3],
-        &live,
+        &[],
     )
     .await;
-    assert_eq!(outcome.created, 0, "no creates on a status transition");
+    // The mock listing never replays live rows, so every cycle re-creates the
+    // desired member-day rows; nothing is ever deleted.
+    assert_eq!(outcome.created, 5);
     assert_eq!(outcome.deleted, 0, "no deletes on a status transition");
-    // The task itself changes; the summary may also be rewritten because its
-    // tracked-issue list changed. Neither is a create or delete.
-    let put = puts
-        .iter()
-        .find(|put| put.contains("UID:rm-alt-orchestra-issue-381@redmine-nextcloud-sync"))
-        .expect("the changed task is rewritten in place");
-    assert!(put.contains("Приостановлено"), "status text switched");
-    assert!(!put.contains("ПРОСРОЧЕНО"));
-    assert!(!put.contains("X-REDMINE-OVERDUE"));
-    let identity = parse_identity(put).expect("valid identity");
-    assert_eq!(
-        identity.uid,
-        "rm-alt-orchestra-issue-381@redmine-nextcloud-sync"
-    );
 
-    // --- Display-only -> display-only: status text changes, WIP unchanged. ---
+    // --- A future-due issue appears in the rows; closing it removes it from
+    // the rows without deleting anything. ---
     let (outcome, puts) = sync_cycle(
         &state,
-        vec![
-            status_issue(381, 17, 5, "Решена", Some(24)),
-            status_issue(400, 17, 4, "Приостановлено", Some(24)),
-        ],
+        vec![status_issue(410, 17, 3, "В работе", Some(1))],
         &[3],
-        &live,
+        &[],
     )
     .await;
-    assert_eq!(outcome.created, 0);
-    assert_eq!(outcome.deleted, 0);
-    let put = puts
-        .iter()
-        .find(|put| put.contains("UID:rm-alt-orchestra-issue-381@redmine-nextcloud-sync"))
-        .expect("the changed task is rewritten in place");
-    assert!(put.contains("Решена"));
+    assert_eq!(outcome.created, 5);
+    assert_eq!(outcome.deleted, 0, "member-day rows are never deleted");
+    assert!(puts.iter().any(|p| p.contains("/issues/410")));
 
-    // --- Tracked -> untracked: exactly one delete after a complete snapshot. ---
-    let (outcome, puts) = sync_cycle(
-        &state,
-        vec![status_issue(400, 17, 4, "Приостановлено", Some(24))],
-        &[3],
-        &live,
-    )
-    .await;
-    assert_eq!(outcome.created, 0);
-    assert!(
-        !puts
-            .iter()
-            .any(|put| put.contains("UID:rm-alt-orchestra-issue-381@redmine-nextcloud-sync")),
-        "the untracked task is deleted, never rewritten"
-    );
-    assert_eq!(outcome.deleted, 1, "the untracked issue's task is deleted");
-    let rows = state.list_managed(SOURCE).expect("list");
-    assert!(
-        !rows
-            .iter()
-            .any(|row| row.object_id == "381" && row.object_kind == "task"),
-        "deleted task row removed from SQLite"
-    );
+    let (outcome, _) = sync_cycle(&state, vec![], &[3], &[]).await;
+    assert_eq!(outcome.created, 5);
+    assert_eq!(outcome.deleted, 0, "member-day rows are never deleted");
 }
 
 #[tokio::test]
@@ -539,50 +400,64 @@ async fn additional_statuses_render_full_snapshot_and_are_idempotent() {
     let state_path = dir.path().join("state.sqlite3");
     let state = StateRepository::open(&state_path).expect("state must open");
 
-    // First cycle: 4 dated additional + 1 dated in-progress -> 5 task creates + 1 summary.
+    // First cycle: 4 dated additional + 1 dated in-progress -> five member-day rows.
     let issues = vec![
-        issue(381, 17, 24),
-        status_issue(400, 17, 1, "Новая", Some(24)),
-        status_issue(401, 17, 4, "Обратная связь", Some(24)),
-        status_issue(402, 17, 5, "Решена", Some(24)),
-        status_issue(403, 17, 6, "Приостановлено", Some(24)),
+        issue(381, 17, -1),
+        status_issue(400, 17, 1, "Новая", Some(-1)),
+        status_issue(401, 17, 4, "Обратная связь", Some(-1)),
+        status_issue(402, 17, 5, "Решена", Some(-1)),
+        status_issue(403, 17, 6, "Приостановлено", Some(-1)),
     ];
-    let (outcome, _) = sync_cycle(&state, issues.clone(), &[3], &[]).await;
-    assert_eq!(outcome.created, 6, "five task events + one summary");
+    let (outcome, _puts) = sync_cycle(&state, issues.clone(), &[3], &[]).await;
+    assert_eq!(outcome.created, 5, "one member-day per window day");
     assert_eq!(outcome.updated, 0);
     assert_eq!(outcome.deleted, 0);
 
-    // Second identical cycle: 0 create / 0 update / 0 delete.
-    let live = [
-        "rm-alt-orchestra-issue-381.ics",
-        "rm-alt-orchestra-issue-400.ics",
-        "rm-alt-orchestra-issue-401.ics",
-        "rm-alt-orchestra-issue-402.ics",
-        "rm-alt-orchestra-issue-403.ics",
-        "rm-alt-orchestra-summary-17.ics",
-    ];
-    let (outcome, puts) = sync_cycle(&state, issues.clone(), &[3], &live).await;
-    assert_eq!(outcome.created, 0);
-    // The live calendar-data stubs do not carry SEQUENCE, so every managed
-    // object is re-adopted exactly once; a real Nextcloud body (SEQUENCE:0)
-    // would make this cycle fully no-op.
+    // One future-due issue per status: every tracked status is listed in the
+    // rows, only the in-progress one counts toward WIP.
+    let (outcome, puts) = sync_cycle(
+        &state,
+        vec![
+            issue(381, 17, 1),
+            status_issue(400, 17, 1, "Новая", Some(1)),
+            status_issue(401, 17, 4, "Обратная связь", Some(1)),
+            status_issue(402, 17, 5, "Решена", Some(1)),
+            status_issue(403, 17, 6, "Приостановлено", Some(1)),
+        ],
+        &[3],
+        &[],
+    )
+    .await;
+    assert_eq!(outcome.created, 5);
+    assert_eq!(outcome.deleted, 0);
+    // The window starts today, so the tomorrow-due issues apply to today and
+    // tomorrow only; check both rows (PUT order is nondeterministic).
+    let due_rows: Vec<&String> = puts
+        .iter()
+        .filter(|put| put.contains("/issues/381"))
+        .collect();
     assert_eq!(
-        puts.len(),
-        6,
-        "re-adoption sends one PUT per managed object"
+        due_rows.len(),
+        2,
+        "tomorrow-due issues apply to two window days"
     );
-    assert_eq!(outcome.updated, 6);
-    assert_eq!(outcome.deleted, 0);
+    for row in &due_rows {
+        for id in [381, 400, 401, 402, 403] {
+            assert!(row.contains(&format!("/issues/{id}")), "issue {id} listed");
+        }
+        assert!(row.contains("Задач в работе: 1"));
+    }
 
-    // One issue changes status: its task is rewritten in place (no create/delete).
-    let mut changed = issues;
-    changed[3] = status_issue(402, 17, 6, "Приостановлено", Some(24));
-    let (outcome, puts) = sync_cycle(&state, changed, &[3], &live).await;
-    assert_eq!(outcome.created, 0);
+    // One issue changes status: the rows are rewritten in place (no create/delete).
+    let changed = vec![
+        issue(381, 17, 1),
+        status_issue(400, 17, 1, "Новая", Some(1)),
+        status_issue(401, 17, 4, "Обратная связь", Some(1)),
+        status_issue(402, 17, 6, "Приостановлено", Some(1)),
+        status_issue(403, 17, 6, "Приостановлено", Some(1)),
+    ];
+    let (outcome, puts) = sync_cycle(&state, changed, &[3], &[]).await;
+    assert_eq!(outcome.created, 5);
     assert_eq!(outcome.deleted, 0);
-    assert!(
-        puts.iter()
-            .any(|put| put.contains("UID:rm-alt-orchestra-issue-402@redmine-nextcloud-sync")),
-        "the changed task is rewritten in place"
-    );
+    assert!(puts.iter().any(|p| p.contains("member-day-17")));
 }

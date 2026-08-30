@@ -5,7 +5,7 @@ use chrono::NaiveDate;
 use chrono_tz::Tz;
 use thiserror::Error;
 
-use super::issue::{Issue, issue_schedule};
+use super::issue::{Issue, is_overdue, issue_schedule};
 use super::load::{LoadLevel, classify_load};
 use super::member::TeamMember;
 
@@ -69,6 +69,9 @@ impl ProjectionWindow {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MemberDayCell {
     pub in_progress_count: usize,
+    /// In-progress issues of this member whose due date is before the window
+    /// start (today); an independent diagnostic that never affects WIP.
+    pub overdue_count: usize,
     pub level: LoadLevel,
     /// Indices into the shared issue snapshot; kept in snapshot order (issue
     /// id ascending).
@@ -140,6 +143,7 @@ pub fn build_member_day_projection(
     let mut cells = vec![
         MemberDayCell {
             in_progress_count: 0,
+            overdue_count: 0,
             level: LoadLevel::Free,
             issue_indices: Vec::new(),
         };
@@ -183,6 +187,9 @@ pub fn build_member_day_projection(
             continue;
         };
         let affects_load = in_progress_status_ids.contains(&issue.status.id);
+        if is_overdue(issue, window.start, in_progress_status_ids) {
+            cells[member_index * day_count].overdue_count += 1;
+        }
 
         for day_index in day_range.clone() {
             let cell = &mut cells[member_index * day_count + day_index];
@@ -213,7 +220,11 @@ fn intersection_indices(
     let last_inclusive = end_exclusive
         .map_or(window.end_exclusive, |end| end.min(window.end_exclusive))
         .checked_sub_days(chrono::Days::new(1))?;
-    let end_index = window.day_index(last_inclusive)? + 1;
+    let end_offset: usize = match (last_inclusive - window.start).num_days().try_into() {
+        Ok(offset) => offset,
+        Err(_) => return None,
+    };
+    let end_index = end_offset + 1;
     (start_index < end_index).then_some(start_index..end_index)
 }
 

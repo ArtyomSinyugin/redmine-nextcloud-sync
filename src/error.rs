@@ -55,6 +55,10 @@ pub enum Error {
     CalendarPayload(String),
     #[error("service error: {0}")]
     Service(String),
+    #[error(
+        "local calendar date changed from {expected} to {actual}; skipping writes for this cycle"
+    )]
+    CalendarDateRolledOver { expected: String, actual: String },
     #[error(transparent)]
     StateDatabase(#[from] StateError),
     #[error("invalid URL: {0}")]

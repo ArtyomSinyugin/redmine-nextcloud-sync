@@ -119,6 +119,7 @@ struct Application {
     redmine_base_url: url::Url,
     in_progress_status_ids: Vec<u64>,
     additional_calendar_status_ids: Vec<u64>,
+    calendar_days_ahead: u16,
     team: Vec<redmine_nextcloud_sync::domain::TeamMember>,
     colors: redmine_nextcloud_sync::calendar::ColorPalette,
     timezone: chrono_tz::Tz,
@@ -157,6 +158,7 @@ impl Application {
             ),
             in_progress_status_ids: config.redmine.in_progress_status_ids.clone(),
             additional_calendar_status_ids: config.redmine.additional_calendar_status_ids.clone(),
+            calendar_days_ahead: config.service.calendar_days_ahead,
             team: config.team_members(),
             colors: config.color_palette(),
             timezone: config.service.timezone,
@@ -193,15 +195,27 @@ async fn sync_once(app: &Application, dry_run: bool) -> Result<()> {
         issues: &issues,
         team: &app.team,
         in_progress_status_ids: &app.in_progress_status_ids,
+        additional_calendar_status_ids: &app.additional_calendar_status_ids,
         today: dtstamp.with_timezone(&app.timezone).date_naive(),
+        calendar_days_ahead: app.calendar_days_ahead,
+        timezone: app.timezone,
         colors: &app.colors,
         dtstamp,
     };
 
-    let outcome = match &app.state {
-        StateAccess::Writer(state) if !dry_run => run_sync_once(&params, caldav, state).await?,
-        StateAccess::Snapshot(rows) if dry_run => run_sync_dry_run(&params, caldav, rows).await?,
-        StateAccess::Empty if dry_run => run_sync_dry_run(&params, caldav, &[]).await?,
+    let (outcome, _plan) = match &app.state {
+        StateAccess::Writer(state) if !dry_run => {
+            let outcome = run_sync_once(&params, caldav, state).await?;
+            (outcome, None)
+        }
+        StateAccess::Snapshot(rows) if dry_run => {
+            let (outcome, plan) = run_sync_dry_run(&params, caldav, rows).await?;
+            (outcome, Some(plan))
+        }
+        StateAccess::Empty if dry_run => {
+            let (outcome, plan) = run_sync_dry_run(&params, caldav, &[]).await?;
+            (outcome, Some(plan))
+        }
         StateAccess::Writer(_)
         | StateAccess::Snapshot(_)
         | StateAccess::Empty
@@ -213,9 +227,14 @@ async fn sync_once(app: &Application, dry_run: bool) -> Result<()> {
     if dry_run {
         println!("Dry-run plan (no writes performed):");
         println!(
-            "  create={} update={} delete={}",
+            "  member_day_create={} member_day_update={} member_day_delete={}",
             outcome.created, outcome.updated, outcome.deleted
         );
+        println!(
+            "  legacy_truncate={} legacy_delete={}",
+            outcome.legacy_truncated, outcome.legacy_deleted
+        );
+        println!("  frozen_past_ignored=0");
         for member in &outcome.workload.members {
             println!(
                 "  member {} {}: tracked={} active={} overdue={} load={:?}",
@@ -229,8 +248,13 @@ async fn sync_once(app: &Application, dry_run: bool) -> Result<()> {
         }
     } else {
         println!(
-            "Sync completed: fetched={} created={} updated={} deleted={}",
-            outcome.fetched_issues, outcome.created, outcome.updated, outcome.deleted
+            "Sync completed: fetched={} created={} updated={} deleted={} legacy_truncated={} legacy_deleted={}",
+            outcome.fetched_issues,
+            outcome.created,
+            outcome.updated,
+            outcome.deleted,
+            outcome.legacy_truncated,
+            outcome.legacy_deleted
         );
     }
 
@@ -269,36 +293,48 @@ async fn check(app: &Application, write_test: bool) -> Result<()> {
         .await
         .map_err(|error| anyhow::anyhow!("redmine snapshot check failed: {error}"))?;
     let today = chrono::Utc::now().with_timezone(&app.timezone).date_naive();
-    let workload = redmine_nextcloud_sync::domain::calculate_workload(
+    // The same daily projection the daemon renders is used for the report, so
+    // `check` output matches what the calendar will show.
+    let window = redmine_nextcloud_sync::domain::projection_window(today, app.calendar_days_ahead)
+        .map_err(|error| anyhow::anyhow!("invalid calendar horizon: {error}"))?;
+    let projection = redmine_nextcloud_sync::domain::build_member_day_projection(
         &issues,
         &app.team,
         &app.in_progress_status_ids,
-        today,
+        &app.additional_calendar_status_ids,
+        window,
+        app.timezone,
     );
-    let tracked_in_team = workload
+    let day_count = projection.window.day_count();
+    let tracked_in_team: usize = projection
         .members
         .iter()
-        .map(|member| member.tracked_issue_indices.len())
-        .sum::<usize>();
-    let in_progress_in_team = workload
+        .enumerate()
+        .map(|(member_index, _)| {
+            projection.cells[member_index * day_count]
+                .issue_indices
+                .len()
+        })
+        .sum();
+    let in_progress_in_team: usize = projection
         .members
         .iter()
-        .map(|member| member.in_progress_issue_count)
-        .sum::<usize>();
+        .enumerate()
+        .map(|(member_index, _)| projection.cells[member_index * day_count].in_progress_count)
+        .sum();
     println!(
-        "redmine snapshot: tracked_total={} tracked_in_team={} in_progress_in_team={} additional_in_team={} outside_team={} unassigned={}",
+        "redmine snapshot: tracked_total={} tracked_in_team_today={} in_progress_in_team_today={} outside_team={} unassigned={}",
         issues.len(),
         tracked_in_team,
         in_progress_in_team,
-        tracked_in_team - in_progress_in_team,
-        workload.diagnostics.issues_outside_team,
-        workload.diagnostics.issues_unassigned
+        projection.diagnostics.outside_team,
+        projection.diagnostics.unassigned
     );
     if issues.is_empty() {
         println!(
             "redmine snapshot warning: no issues matched projectIds/tracked status IDs; verify filters and API visibility"
         );
-    } else if in_progress_in_team == 0 && workload.diagnostics.issues_outside_team > 0 {
+    } else if in_progress_in_team == 0 && projection.diagnostics.outside_team > 0 {
         println!(
             "redmine snapshot warning: no assignee matches teamMembers.redmineUserId; active assignees follow"
         );
@@ -311,30 +347,32 @@ async fn check(app: &Application, write_test: bool) -> Result<()> {
     }
 
     if write_test {
-        let check_id = uuid::Uuid::new_v4();
-        let uid = format!(
-            "rm-{}-check-test-{}@redmine-nextcloud-sync",
-            app.source_id, check_id
-        );
-        let name = format!("rm-{}-check-test-{}.ics", app.source_id, check_id.simple());
-        let ics = format!(
-            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//ALT Team//redmine-nextcloud-sync//RU\r\nBEGIN:VEVENT\r\nUID:{uid}\r\nSEQUENCE:0\r\nDTSTAMP:20260101T000000Z\r\nDTSTART;VALUE=DATE:20260101\r\nDTEND;VALUE=DATE:20260102\r\nSUMMARY:redmine-nextcloud-sync write test\r\nTRANSP:TRANSPARENT\r\nX-SYNC-OWNER:redmine-nextcloud-sync\r\nX-REDMINE-SOURCE-ID:{}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
-            app.source_id
-        );
-        match caldav.create_resource(&name, &ics).await {
-            Ok(etag) => {
-                println!("write test: created {name}");
-                if let Err(error) = caldav.delete_resource(&name, &etag).await {
-                    bail!("write test: cleanup failed for {name}: {error}");
-                }
-                println!("write test: deleted {name}");
-            }
-            Err(error) => bail!("write test failed: {error}"),
-        }
+        run_write_test(caldav, &app.source_id).await?;
     } else {
         println!("write test: skipped (use --write-test to verify write access)");
     }
 
+    Ok(())
+}
+
+/// Creates and immediately deletes a technical test event to prove write access.
+async fn run_write_test(caldav: &CalDavClient, source_id: &str) -> Result<()> {
+    let check_id = uuid::Uuid::new_v4();
+    let uid = format!("rm-{source_id}-check-test-{check_id}@redmine-nextcloud-sync");
+    let name = format!("rm-{source_id}-check-test-{}.ics", check_id.simple());
+    let ics = format!(
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//ALT Team//redmine-nextcloud-sync//RU\r\nBEGIN:VEVENT\r\nUID:{uid}\r\nSEQUENCE:0\r\nDTSTAMP:20260101T000000Z\r\nDTSTART;VALUE=DATE:20260101\r\nDTEND;VALUE=DATE:20260102\r\nSUMMARY:redmine-nextcloud-sync write test\r\nTRANSP:TRANSPARENT\r\nX-SYNC-OWNER:redmine-nextcloud-sync\r\nX-REDMINE-SOURCE-ID:{source_id}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+    );
+    match caldav.create_resource(&name, &ics).await {
+        Ok(etag) => {
+            println!("write test: created {name}");
+            if let Err(error) = caldav.delete_resource(&name, &etag).await {
+                bail!("write test: cleanup failed for {name}: {error}");
+            }
+            println!("write test: deleted {name}");
+        }
+        Err(error) => bail!("write test failed: {error}"),
+    }
     Ok(())
 }
 

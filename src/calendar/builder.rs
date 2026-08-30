@@ -618,6 +618,125 @@ pub enum CalendarError {
     IssueWithoutDates,
 }
 
+/// Re-renders an existing all-day `VEVENT` payload with new inclusive
+/// `DTSTART`/`DTEND` dates, the given `LAST-MODIFIED` and `SEQUENCE`, and
+/// everything else (UID, SUMMARY, X-properties) preserved verbatim.
+///
+/// Used for the one-time legacy cutover truncation. The input must contain
+/// exactly one `VEVENT`; `DTEND` is replaced even when absent. Lines are
+/// unfolded first, then re-folded at 75 octets per RFC 5545.
+///
+/// # Errors
+///
+/// Returns a string error when the payload has no `VEVENT`.
+pub fn truncate_event_dates(
+    payload: &str,
+    start_inclusive: NaiveDate,
+    end_exclusive: NaiveDate,
+    last_modified: DateTime<Utc>,
+    sequence: u32,
+) -> Result<String, String> {
+    // Unfold continued lines (continuation = leading space or tab).
+    let mut unfolded: Vec<String> = Vec::new();
+    for physical_line in payload.lines() {
+        let line = physical_line.trim_end_matches('\r');
+        if line.starts_with([' ', '\t']) {
+            if let Some(previous) = unfolded.last_mut() {
+                previous.push_str(&line[1..]);
+            }
+        } else {
+            unfolded.push(line.to_owned());
+        }
+    }
+
+    let new_start = format!("DTSTART;VALUE=DATE:{}", start_inclusive.format("%Y%m%d"));
+    let new_end = format!("DTEND;VALUE=DATE:{}", end_exclusive.format("%Y%m%d"));
+    let new_modified = format!("LAST-MODIFIED:{}", last_modified.format("%Y%m%dT%H%M%SZ"));
+    let new_sequence = format!("SEQUENCE:{sequence}");
+
+    let mut out: Vec<String> = Vec::with_capacity(unfolded.len());
+    let mut in_event = false;
+    for line in &unfolded {
+        if line.eq_ignore_ascii_case("BEGIN:VEVENT") {
+            in_event = true;
+            out.push(line.clone());
+            continue;
+        }
+        if line.eq_ignore_ascii_case("END:VEVENT") {
+            out.push(new_modified.clone());
+            out.push(new_sequence.clone());
+            out.push(line.clone());
+            in_event = false;
+            continue;
+        }
+        if in_event {
+            let name = line
+                .split_once(':')
+                .map(|(name, _)| name.split(';').next().unwrap_or(name))
+                .unwrap_or_default();
+            if name.eq_ignore_ascii_case("DTSTART") {
+                out.push(new_start.clone());
+                continue;
+            }
+            if name.eq_ignore_ascii_case("DTEND") {
+                out.push(new_end.clone());
+                continue;
+            }
+            if name.eq_ignore_ascii_case("LAST-MODIFIED") || name.eq_ignore_ascii_case("SEQUENCE") {
+                // Replaced right before END:VEVENT; drop the original line.
+                continue;
+            }
+        }
+        out.push(line.clone());
+    }
+
+    if !out
+        .iter()
+        .any(|line| line.eq_ignore_ascii_case("BEGIN:VEVENT"))
+    {
+        return Err("payload has no VEVENT to truncate".to_owned());
+    }
+
+    let mut ics = String::new();
+    for line in &out {
+        fold_line(&mut ics, line)?;
+    }
+    Ok(ics)
+}
+
+/// Appends one unfolded content line with CRLF endings, folded at 75 octets
+/// per RFC 5545 (continuation lines start with a single space).
+fn fold_line(out: &mut String, line: &str) -> Result<(), String> {
+    use std::fmt::Write;
+    let bytes = line.as_bytes();
+    if bytes.len() <= 75 {
+        write!(out, "{line}\r\n")
+            .map_err(|error| format!("cannot write iCalendar line: {error}"))?;
+        return Ok(());
+    }
+    // Cut on char boundaries, first segment up to 75 octets.
+    let mut start = 0usize;
+    let mut first = true;
+    while start < line.len() {
+        let limit = if first { 75 } else { 74 };
+        let mut end = start + limit;
+        while end > start && !line.is_char_boundary(end) {
+            end -= 1;
+        }
+        let segment = &line[start..end];
+        if first {
+            write!(out, "{segment}\r\n")
+                .map_err(|error| format!("cannot write iCalendar line: {error}"))?;
+            first = false;
+        } else {
+            write!(out, " {segment}\r\n")
+                .map_err(|error| format!("cannot write iCalendar line: {error}"))?;
+        }
+        start = end;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::OnceLock;
@@ -1196,5 +1315,63 @@ mod tests {
         )
         .expect("member day must build");
         assert_ne!(a.fingerprint(), changed.fingerprint());
+    }
+
+    #[test]
+    fn truncation_rewrites_dates_and_sequence_preserving_identity() {
+        let payload = "BEGIN:VCALENDAR\r\nPRODID:-//x//y//EN\r\nBEGIN:VEVENT\r\nUID:rm-alt-orchestra-issue-381@redmine-nextcloud-sync\r\nDTSTART;VALUE=DATE:20260720\r\nDTEND;VALUE=DATE:20260815\r\nSUMMARY:[Ivan] RM#381 high load (3)\r\nSEQUENCE:4\r\nLAST-MODIFIED:20260720T090000Z\r\nX-SYNC-OWNER:redmine-nextcloud-sync\r\nX-REDMINE-SOURCE-ID:alt-orchestra\r\nDESCRIPTION:Source: Redmine\\, long line that must be folded by the truncation renderer because it is definitely longer than seventy five octets in total length.\r\nEND:VEVENT\r\nEND:VCALENDAR";
+        let start = NaiveDate::from_ymd_opt(2026, 7, 20).expect("date");
+        let end = NaiveDate::from_ymd_opt(2026, 8, 30).expect("date");
+        let modified = Utc
+            .with_ymd_and_hms(2026, 8, 30, 9, 0, 0)
+            .single()
+            .expect("ts");
+        let ics = truncate_event_dates(payload, start, end, modified, 5).expect("truncated");
+
+        // Dates and sequence are rewritten...
+        assert!(ics.contains("DTSTART;VALUE=DATE:20260720"));
+        assert!(ics.contains("DTEND;VALUE=DATE:20260830"));
+        assert!(ics.contains("SEQUENCE:5\r\n"));
+        assert!(ics.contains("LAST-MODIFIED:20260830T090000Z\r\n"));
+        // ...while identity and content are preserved.
+        assert!(ics.contains("UID:rm-alt-orchestra-issue-381@redmine-nextcloud-sync"));
+        assert!(ics.contains("X-SYNC-OWNER:redmine-nextcloud-sync"));
+        assert!(ics.contains("X-REDMINE-SOURCE-ID:alt-orchestra"));
+        assert!(ics.contains("SUMMARY:[Ivan] RM#381 high load (3)"));
+        // The folded description unfolds back to the original text.
+        let unfolded: String = ics.lines().map(|line| line.trim_end_matches('\r')).fold(
+            String::new(),
+            |mut acc, line| {
+                if line.starts_with([' ', '\t']) {
+                    let cut = acc.len().saturating_sub(1);
+                    acc.truncate(cut);
+                    acc.push_str(&line[1..]);
+                } else {
+                    acc.push_str(line);
+                    acc.push('\n');
+                }
+                acc
+            },
+        );
+        assert!(
+            unfolded.contains("Source: Redmine") && unfolded.contains("octets in"),
+            "unfolded={unfolded:?}"
+        );
+    }
+
+    #[test]
+    fn truncation_rejects_payloads_without_vevent() {
+        assert!(
+            truncate_event_dates(
+                "BEGIN:VCALENDAR\r\nEND:VCALENDAR",
+                NaiveDate::from_ymd_opt(2026, 7, 20).expect("date"),
+                NaiveDate::from_ymd_opt(2026, 8, 30).expect("date"),
+                Utc.with_ymd_and_hms(2026, 8, 30, 9, 0, 0)
+                    .single()
+                    .expect("ts"),
+                1
+            )
+            .is_err()
+        );
     }
 }

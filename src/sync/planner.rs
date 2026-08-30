@@ -6,8 +6,8 @@
 use chrono::{DateTime, NaiveDate, Utc};
 
 use crate::{
-    calendar::{ColorPalette, RenderContext, build_member_summary_event, build_task_event},
-    domain::{Issue, TeamMember, WorkloadSnapshot, is_overdue},
+    calendar::{ColorPalette, RenderContext, StatusOrder, build_member_day_event},
+    domain::{Issue, MemberDayProjection, TeamMember},
 };
 
 /// The inputs required to compute a sync plan for one cycle.
@@ -18,7 +18,14 @@ pub struct PlanInput<'a> {
     pub issues: &'a [Issue],
     pub team: &'a [TeamMember],
     pub in_progress_status_ids: &'a [u64],
+    pub additional_calendar_status_ids: &'a [u64],
+    /// The mutable window start (today); `end_exclusive` is derived from the
+    /// configured horizon.
     pub today: NaiveDate,
+    /// Configured `calendar_days_ahead` horizon.
+    pub calendar_days_ahead: u16,
+    /// Timezone used to convert UTC timestamps into local calendar dates.
+    pub timezone: chrono_tz::Tz,
     pub colors: &'a ColorPalette,
     /// The `DTSTAMP`/`LAST-MODIFIED` timestamp for newly built events.
     pub dtstamp: DateTime<Utc>,
@@ -90,6 +97,30 @@ pub struct StateObjectKey {
     pub object_id: String,
 }
 
+/// A legacy task/summary object whose whole range lies in the future:
+/// replaced by member-day rows, so it is deleted on cutover.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlannedLegacyDelete {
+    pub kind: String,
+    pub object_id: String,
+    pub name: String,
+    pub uid: String,
+    pub etag: crate::nextcloud::EntityTag,
+}
+
+/// A legacy task/summary object that straddles today: its `DTEND` is
+/// truncated to today with a one-time update; the past part is preserved.
+#[derive(Debug, Clone)]
+pub struct PlannedLegacyTruncate {
+    pub kind: String,
+    pub object_id: String,
+    pub name: String,
+    pub uid: String,
+    pub etag: crate::nextcloud::EntityTag,
+    /// The rendered truncated payload (original content, `DTEND = today`).
+    pub ics: String,
+}
+
 /// A complete sync plan for one cycle.
 #[derive(Debug, Clone, Default)]
 pub struct SyncPlan {
@@ -97,95 +128,66 @@ pub struct SyncPlan {
     pub updates: Vec<PlannedUpdate>,
     /// Current-state objects (by `name`) that are not in the desired set.
     pub deletes: Vec<PlannedDelete>,
-    /// SQLite rows whose resources no longer exist in CalDAV.
+    /// Legacy objects to remove because member-day rows replace them.
+    pub legacy_deletes: Vec<PlannedLegacyDelete>,
+    /// Legacy objects straddling today, truncated to `DTEND = today`.
+    pub legacy_truncations: Vec<PlannedLegacyTruncate>,
+    /// SQLite metadata keys removed in the same batch as the plan.
     pub orphaned_state: Vec<StateObjectKey>,
 }
 
-/// Computes the desired calendar objects for a complete Redmine snapshot.
+/// Builds one daily event per enabled member per window day.
 ///
-/// Task events are built only for issues with a valid all-day range; issues
-/// without dates (or with an invalid range) still contribute to the member
-/// summary and diagnostics but produce no task event of their own.
+/// The desired set is exactly `enabled members × window days` `MemberDay`
+/// events; workload and issue lists come from the shared projection, so there
+/// is a single source of truth for WIP.
 ///
 /// # Errors
 ///
-/// Returns an error when a calendar object cannot be built for a reason other
-/// than the two expected data-quality cases described above.
-pub fn plan_desired_events(
+/// Returns [`crate::error::Error::CalendarPayload`] when a member-day event
+/// cannot be rendered (date overflow).
+///
+/// # Panics
+///
+/// Panics on the per-day index conversion, which fits `i64` for any window
+/// that survives date arithmetic.
+pub fn plan_member_day_events(
     input: &PlanInput<'_>,
-    snapshot: &WorkloadSnapshot,
+    projection: &MemberDayProjection,
 ) -> Result<Vec<DesiredEvent>, crate::error::Error> {
-    // Task events are resolved through the snapshot's one-pass issue index.
-    let issues = input.issues;
+    let status_order = StatusOrder {
+        in_progress: input.in_progress_status_ids,
+        additional: input.additional_calendar_status_ids,
+    };
+    let ctx = RenderContext {
+        source_id: input.source_id,
+        redmine_base_url: input.redmine_base_url,
+        dtstamp: input.dtstamp,
+        last_modified: input.dtstamp,
+        sequence: 0,
+    };
 
     let mut desired: Vec<DesiredEvent> = Vec::new();
-
-    for member_workload in &snapshot.members {
-        let level = member_workload.level;
-        let in_progress_count = member_workload.in_progress_issue_count;
-        // Temporary reference collection for the summary; it keeps the
-        // snapshot's issue-id order and avoids a second domain snapshot.
-        let tracked_issues: Vec<&Issue> = member_workload
-            .tracked_issue_indices
-            .iter()
-            .map(|&position| &issues[position])
-            .collect();
-
-        // One daily summary event per enabled member, even at zero load.
-        let summary_ctx = RenderContext {
-            source_id: input.source_id,
-            redmine_base_url: input.redmine_base_url,
-            dtstamp: input.dtstamp,
-            last_modified: input.dtstamp,
-            sequence: 0,
-        };
-        let summary = build_member_summary_event(
-            &member_workload.member,
-            &tracked_issues,
-            in_progress_count,
-            member_workload.overdue_issue_count,
-            input.today,
-            input.colors,
-            summary_ctx,
-        )
-        .map_err(|error| crate::error::Error::CalendarPayload(error.to_string()))?;
-        desired.push(desired_from_spec(summary));
-
-        // One task event per tracked issue that has a valid date range.
-        for &position in &member_workload.tracked_issue_indices {
-            let issue = &issues[position];
-            let overdue = is_overdue(issue, input.today, input.in_progress_status_ids);
-            let task_ctx = RenderContext {
-                source_id: input.source_id,
-                redmine_base_url: input.redmine_base_url,
-                dtstamp: input.dtstamp,
-                last_modified: input.dtstamp,
-                sequence: 0,
-            };
-            let is_in_progress = input.in_progress_status_ids.contains(&issue.status.id);
-            match build_task_event(
-                issue,
-                &member_workload.member,
-                level,
-                in_progress_count,
-                is_in_progress,
-                overdue,
+    for (member_index, member) in projection.members.iter().enumerate() {
+        for day_index in 0..projection.window.day_count() {
+            let date = projection.window.start
+                + chrono::Duration::days(
+                    i64::try_from(day_index).expect("window day index fits in i64"),
+                );
+            let cell = &projection.cells[member_index * projection.window.day_count() + day_index];
+            let spec = build_member_day_event(
+                member,
+                date,
+                cell.in_progress_count,
+                cell.level,
+                input.issues,
+                &cell.issue_indices,
+                &status_order,
                 input.colors,
-                task_ctx,
-            ) {
-                Ok(task) => desired.push(desired_from_spec(task)),
-                Err(
-                    crate::calendar::CalendarError::IssueWithoutDates
-                    | crate::calendar::CalendarError::IssueDate(
-                        crate::domain::IssueDateError::StartAfterDue { .. },
-                    ),
-                ) => {}
-                Err(error) => {
-                    return Err(crate::error::Error::CalendarPayload(error.to_string()));
-                }
-            }
-            // Issues without dates or with an invalid range are intentionally
-            // not turned into a task event; they remain visible in the summary.
+                ctx,
+            )
+            .map_err(|error| crate::error::Error::CalendarPayload(error.to_string()))?;
+            desired.push(desired_from_spec(spec));
         }
     }
 
@@ -200,9 +202,10 @@ fn desired_from_spec(spec: crate::calendar::EventSpec) -> DesiredEvent {
 #[cfg(test)]
 mod tests {
     use chrono::{TimeZone, Utc};
+    use chrono_tz::Tz;
 
     use super::*;
-    use crate::domain::Reference;
+    use crate::domain::{Reference, build_member_day_projection, projection_window};
 
     fn colors() -> ColorPalette {
         ColorPalette {
@@ -224,10 +227,6 @@ mod tests {
             display_name: format!("Member {id}"),
             enabled: true,
         }
-    }
-
-    fn issue(id: u64, assignee: Option<u64>, due: Option<NaiveDate>) -> Issue {
-        issue_with_status(id, assignee, 3, due)
     }
 
     fn issue_with_status(
@@ -263,191 +262,121 @@ mod tests {
         }
     }
 
-    /// Builds the desired events for a one-member team with the given issues.
-    fn plan_result(issues: &[Issue]) -> Result<Vec<DesiredEvent>, crate::error::Error> {
-        let team = vec![member(17)];
-        let input = PlanInput {
-            source_id: "alt-orchestra",
-            redmine_base_url: &crate::redmine::normalize_base_url(
+    static TEST_BASE_URL: std::sync::OnceLock<url::Url> = std::sync::OnceLock::new();
+    static PALETTE: std::sync::OnceLock<ColorPalette> = std::sync::OnceLock::new();
+
+    fn plan_input<'a>(issues: &'a [Issue], team: &'a [TeamMember]) -> PlanInput<'a> {
+        let base_url = TEST_BASE_URL.get_or_init(|| {
+            crate::redmine::normalize_base_url(
                 &"https://redmine.example.test".parse().expect("valid URL"),
-            ),
+            )
+        });
+        PlanInput {
+            source_id: "alt-orchestra",
+            redmine_base_url: base_url,
             issues,
-            team: &team,
+            team,
             in_progress_status_ids: &[3],
+            additional_calendar_status_ids: &[1],
             today: date(25),
-            colors: &colors(),
+            calendar_days_ahead: 4,
+            timezone: Tz::UTC,
+            colors: PALETTE.get_or_init(colors),
             dtstamp: Utc
                 .with_ymd_and_hms(2026, 7, 13, 9, 0, 0)
                 .single()
                 .expect("ts"),
-        };
-        let snapshot = crate::domain::calculate_workload(issues, &team, &[3], date(25));
-        plan_desired_events(&input, &snapshot)
-    }
-
-    fn task_of(plan: &[DesiredEvent]) -> &DesiredEvent {
-        plan.iter()
-            .find(|e| e.kind() == crate::sync::ManagedKind::Task)
-            .expect("task event")
+        }
     }
 
     fn plan(issues: &[Issue]) -> Vec<DesiredEvent> {
-        plan_result(issues).expect("valid plan")
+        let team = [member(17)];
+        let input = plan_input(issues, &team);
+        let window = projection_window(input.today, input.calendar_days_ahead).expect("window");
+        let projection = build_member_day_projection(
+            issues,
+            &team,
+            input.in_progress_status_ids,
+            input.additional_calendar_status_ids,
+            window,
+            input.timezone,
+        );
+        plan_member_day_events(&input, &projection).expect("valid plan")
     }
 
     #[test]
-    fn plans_summary_for_zero_load_member() {
+    fn plans_one_event_per_member_per_window_day() {
         let plan = plan(&[]);
-        assert_eq!(plan.len(), 1);
-        assert_eq!(plan[0].kind(), crate::sync::ManagedKind::MemberSummary);
+        assert_eq!(plan.len(), 5, "one member x five window days");
+        assert!(
+            plan.iter()
+                .all(|event| event.kind() == crate::sync::ManagedKind::MemberDay)
+        );
         assert!(plan[0].spec.summary.contains("свободен (0)"));
     }
 
     #[test]
-    fn plans_all_tracked_statuses_with_wip_from_in_progress_only() {
-        // One member, five tracked issues across different statuses; only one
-        // is in progress, so the load level stays Low and every issue keeps a
-        // distinct stable resource name/UID.
+    fn in_progress_and_additional_issues_appear_in_the_same_member_day() {
+        // Both issues apply to the whole window (due after the last day).
         let issues = vec![
-            issue_with_status(101, Some(17), 3, Some(date(24))), // in progress
-            issue_with_status(102, Some(17), 1, Some(date(24))),
-            issue_with_status(103, Some(17), 4, Some(date(24))),
-            issue_with_status(104, Some(17), 5, Some(date(24))),
-            issue_with_status(105, Some(17), 6, Some(date(24))),
+            issue_with_status(101, Some(17), 3, Some(date(31))),
+            issue_with_status(102, Some(17), 1, Some(date(31))),
         ];
         let plan = plan(&issues);
-
-        assert_eq!(plan.len(), 6, "five task events + one summary");
-        let names: Vec<&str> = plan.iter().map(DesiredEvent::name).collect();
-        let uids: Vec<&str> = plan.iter().map(DesiredEvent::uid).collect();
-        assert_eq!(
-            names.len(),
-            names
-                .into_iter()
-                .collect::<std::collections::HashSet<_>>()
-                .len()
-        );
-        assert_eq!(
-            uids.len(),
-            uids.into_iter()
-                .collect::<std::collections::HashSet<_>>()
-                .len()
-        );
-
-        let in_progress = task_of(&plan);
-        assert_eq!(in_progress.object_id(), "101");
-        assert!(in_progress.spec.summary.contains("Status 3"));
-        assert!(in_progress.spec.summary.contains("низкая загрузка (1)"));
-        let display_only = plan
-            .iter()
-            .find(|e| e.object_id() == "102")
-            .expect("display-only task");
-        assert!(display_only.spec.summary.contains("Status 1"));
-        assert!(
-            !display_only.spec.summary.contains("загрузка"),
-            "display-only summary must not claim WIP"
-        );
+        assert_eq!(plan.len(), 5);
+        // The WIP label counts only the in-progress issue; both full URLs are
+        // listed in the description.
+        let today = &plan[0];
+        assert!(today.spec.summary.contains("низкая загрузка (1)"));
+        assert!(today.spec.description.contains("/issues/101"));
+        assert!(today.spec.description.contains("/issues/102"));
     }
 
     #[test]
-    fn issue_url_appears_in_summary_description_and_url_property() {
-        let issues = vec![issue(4352, Some(17), Some(date(24)))];
+    fn issue_url_uses_the_configured_base() {
+        let issues = vec![issue_with_status(4352, Some(17), 3, None)];
         let plan = plan(&issues);
-        let task = task_of(&plan);
-        let expected = "https://redmine.example.test/issues/4352";
-        assert!(task.spec.summary.contains(expected));
-        assert!(task.spec.description.contains(expected));
-        assert_eq!(task.spec.url.as_deref(), Some(expected));
-
-        let summary = plan
-            .iter()
-            .find(|e| e.kind() == crate::sync::ManagedKind::MemberSummary)
-            .expect("summary");
-        assert!(summary.spec.description.contains(expected));
+        assert!(
+            plan[0]
+                .spec
+                .description
+                .contains("https://redmine.example.test/issues/4352")
+        );
     }
 
     #[test]
-    fn undated_tracked_issue_stays_in_summary_without_task_event() {
+    fn undated_issue_stays_in_the_member_day_description() {
         let issues = vec![issue_with_status(4370, Some(17), 1, None)];
         let plan = plan(&issues);
-
-        assert_eq!(plan.len(), 1, "no task VEVENT for an undated issue");
-        let summary = &plan[0];
-        assert_eq!(summary.kind(), crate::sync::ManagedKind::MemberSummary);
-        assert!(summary.spec.description.contains("Status 1"));
+        assert_eq!(plan.len(), 5);
         assert!(
-            summary
+            plan[0]
                 .spec
                 .description
                 .contains("https://redmine.example.test/issues/4370")
         );
-        assert!(summary.spec.description.contains("даты не указаны"));
     }
 
     #[test]
-    fn plans_task_and_summary_for_dated_issue() {
-        let issues = vec![issue(381, Some(17), Some(date(24)))];
-        let plan = plan(&issues);
-        assert_eq!(plan.len(), 2);
-        assert!(
-            plan.iter()
-                .any(|e| e.kind() == crate::sync::ManagedKind::Task && e.object_id() == "381")
-        );
-        assert!(
-            plan.iter()
-                .any(|e| e.kind() == crate::sync::ManagedKind::MemberSummary)
-        );
-    }
-
-    #[test]
-    fn omits_task_event_for_issue_without_dates() {
-        let issues = vec![issue(381, Some(17), None)];
-        // Only the summary is produced; the undated issue stays in it.
-        let plan = plan(&issues);
-        assert_eq!(plan.len(), 1);
-        assert_eq!(plan[0].kind(), crate::sync::ManagedKind::MemberSummary);
-    }
-
-    #[test]
-    fn propagates_unexpected_task_calendar_errors() {
-        let issues = vec![issue(381, Some(17), Some(NaiveDate::MAX))];
-        assert!(matches!(
-            plan_result(&issues),
-            Err(crate::error::Error::CalendarPayload(_))
-        ));
-    }
-
-    #[test]
-    fn fingerprint_changes_when_logical_content_changes() {
-        let before = vec![issue(381, Some(17), Some(date(24)))];
-        // Moving the due date changes DTSTART/DTEND -> different fingerprint.
-        let after = vec![issue(381, Some(17), Some(date(30)))];
-        let before_plan = plan(&before);
-        let after_plan = plan(&after);
-        let task_before = before_plan
-            .iter()
-            .find(|e| e.kind() == crate::sync::ManagedKind::Task)
-            .expect("task");
-        let task_after = after_plan
-            .iter()
-            .find(|e| e.kind() == crate::sync::ManagedKind::Task)
-            .expect("task");
-        assert_ne!(task_before.payload_hash, task_after.payload_hash);
-    }
-
-    #[test]
-    fn fingerprint_is_stable_for_identical_specs() {
-        let issues = vec![issue(381, Some(17), Some(date(24)))];
+    fn fingerprints_are_stable_for_identical_plans() {
+        let issues = vec![issue_with_status(381, Some(17), 3, Some(date(24)))];
         let a = plan(&issues);
         let b = plan(&issues);
         assert_eq!(a[0].payload_hash, b[0].payload_hash);
-        assert_eq!(a[1].payload_hash, b[1].payload_hash);
+    }
+
+    #[test]
+    fn fingerprint_changes_when_the_due_date_moves() {
+        let before = vec![issue_with_status(381, Some(17), 3, Some(date(24)))];
+        let after = vec![issue_with_status(381, Some(17), 3, Some(date(30)))];
+        let a = plan(&before);
+        let b = plan(&after);
+        assert_ne!(a[0].payload_hash, b[0].payload_hash);
     }
 
     #[test]
     fn desired_events_are_unrendered_until_reconcile() {
-        let issues = vec![issue(381, Some(17), Some(date(24)))];
-        let plan = plan(&issues);
-        assert_eq!(plan.len(), 2);
+        let issues = vec![issue_with_status(381, Some(17), 3, Some(date(24)))];
+        assert_eq!(plan(&issues).len(), 5);
     }
 }

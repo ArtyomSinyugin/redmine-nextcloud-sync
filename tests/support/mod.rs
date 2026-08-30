@@ -24,7 +24,10 @@ pub struct OwnedRunParams {
     pub issues: Vec<Issue>,
     pub team: Vec<TeamMember>,
     pub in_progress_status_ids: Vec<u64>,
+    pub additional_calendar_status_ids: Vec<u64>,
     pub today: NaiveDate,
+    pub calendar_days_ahead: u16,
+    pub timezone: chrono_tz::Tz,
     pub colors: ColorPalette,
     pub dtstamp: chrono::DateTime<Utc>,
 }
@@ -37,7 +40,10 @@ impl OwnedRunParams {
             issues: &self.issues,
             team: &self.team,
             in_progress_status_ids: &self.in_progress_status_ids,
+            additional_calendar_status_ids: &self.additional_calendar_status_ids,
             today: self.today,
+            calendar_days_ahead: self.calendar_days_ahead,
+            timezone: self.timezone,
             colors: &self.colors,
             dtstamp: self.dtstamp,
         }
@@ -163,10 +169,21 @@ pub fn team() -> Vec<TeamMember> {
     }]
 }
 
-/// Minimal owned VEVENT payload for a managed resource name.
+/// Minimal owned VEVENT payload for a managed resource name. The UID is the
+/// full stable event UID (without the `@domain` suffix, which is appended).
 pub fn owned_payload(uid: &str) -> String {
     format!(
         "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:{uid}@redmine-nextcloud-sync\r\nSEQUENCE:1\r\nX-SYNC-OWNER:redmine-nextcloud-sync\r\nX-REDMINE-SOURCE-ID:{SOURCE}\r\nEND:VEVENT\r\nEND:VCALENDAR"
+    )
+}
+
+/// The canonical managed event UID for a member-day resource name.
+pub fn member_day_uid(name: &str) -> String {
+    let base = name.trim_end_matches(".ics");
+    format!(
+        "rm-{SOURCE}-member-day-{}@redmine-nextcloud-sync",
+        base.strip_prefix(&format!("rm-{SOURCE}-member-day-"))
+            .expect("member-day prefix")
     )
 }
 
@@ -191,7 +208,29 @@ pub fn listing_response(names: &[&str]) -> wiremock::ResponseTemplate {
             body,
             "<d:response><d:href>/remote.php/dav/calendars/redmine-sync/team/{name}</d:href>"
         );
-        let data = xml_escape(&owned_payload(name.trim_end_matches(".ics")));
+        // Member-day rows need a DTSTART so the mutable-window filter can see
+        // their local event date, and the canonical UID so ownership is proven.
+        let data = if name.contains("member-day-") {
+            // The wire name ends with `-{YYYYMMDD}.ics`; the user id digits
+            // appear earlier, so take the last eight digits before `.ics`.
+            let stem = name.trim_end_matches(".ics");
+            let digits: String = stem
+                .chars()
+                .filter(char::is_ascii_digit)
+                .rev()
+                .take(8)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
+            let uid = member_day_uid(name);
+            format!(
+                "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nDTSTART;VALUE=DATE:{digits}\r\nUID:{uid}\r\nSEQUENCE:1\r\nX-SYNC-OWNER:redmine-nextcloud-sync\r\nX-REDMINE-SOURCE-ID:{SOURCE}\r\nEND:VEVENT\r\nEND:VCALENDAR"
+            )
+        } else {
+            owned_payload(name.trim_end_matches(".ics"))
+        };
+        let data = xml_escape(&data);
         let _ = write!(
             body,
             "<d:propstat><d:prop><d:getetag>\"e1\"</d:getetag><d:getcontenttype>text/calendar</d:getcontenttype><c:calendar-data xmlns:c=\"urn:ietf:params:xml:ns:caldav\">{data}</c:calendar-data></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>",

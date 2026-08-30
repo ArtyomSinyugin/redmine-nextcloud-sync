@@ -80,6 +80,32 @@ const CALENDAR_QUERY_REPORT: &str = r#"<?xml version="1.0" encoding="utf-8"?>
   </c:filter>
 </c:calendar-query>"#;
 
+const MUTABLE_QUERY_TEMPLATE: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<c:calendar-query xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">
+  <d:prop>
+    <d:getetag/>
+    <c:calendar-data/>
+  </d:prop>
+  <c:filter>
+    <c:comp-filter name="VCALENDAR">
+      <c:comp-filter name="VEVENT">
+        {}
+      </c:comp-filter>
+    </c:comp-filter>
+  </c:filter>
+</c:calendar-query>"#;
+
+/// The start-only (open-ended) time-range filter for the mutable calendar
+/// window. `start` is the UTC midnight of the day before today (defensive
+/// overfetch for timezone edges); no `end` attribute, so stale future rows are
+/// still returned when the horizon shrinks.
+fn mutable_time_range_filter(start_utc: chrono::DateTime<chrono::Utc>) -> String {
+    format!(
+        r#"<c:time-range start="{start}"/>"#,
+        start = start_utc.format("%Y-%m-%dT%H:%M:%SZ")
+    )
+}
+
 /// Minimal information about the calendar root from `PROPFIND` Depth 0.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CalendarInfo {
@@ -199,6 +225,66 @@ impl CalDavClient {
     ///
     /// Only on the static `REPORT` method token, which is valid by construction.
     pub async fn list_resources(&self) -> Result<Vec<super::multistatus::Resource>, Error> {
+        self.list_calendar_query(CALENDAR_QUERY_REPORT.to_owned())
+            .await
+    }
+
+    /// Lists the mutable window: today and future member-day rows, plus legacy
+    /// task/summary objects that reach into the future (cutover candidates).
+    ///
+    /// Uses a start-only `time-range` (UTC midnight of the day before `today`,
+    /// no end) so that past rows are not transferred while stale future rows
+    /// survive a horizon shrink. Member-day rows are filtered to managed names
+    /// whose local event date is inside `[today, window_end_exclusive)`;
+    /// legacy objects are returned unfiltered and classified by the planner.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::list_resources`].
+    pub async fn list_mutable_resources(
+        &self,
+        today: chrono::NaiveDate,
+        timezone: chrono_tz::Tz,
+        window_end_exclusive: chrono::NaiveDate,
+    ) -> Result<Vec<super::multistatus::Resource>, Error> {
+        let previous_day = today
+            .checked_sub_days(chrono::Days::new(1))
+            .ok_or_else(|| Error::CalDavProtocol("today underflows the date range".to_owned()))?;
+        let start_utc = chrono::DateTime::from_naive_utc_and_offset(
+            previous_day
+                .and_hms_opt(0, 0, 0)
+                .ok_or_else(|| Error::CalDavProtocol("midnight is not a valid time".to_owned()))?,
+            chrono::Utc,
+        );
+        let filter = MUTABLE_QUERY_TEMPLATE.replace("{}", &mutable_time_range_filter(start_utc));
+
+        Ok(self
+            .list_calendar_query(filter)
+            .await?
+            .into_iter()
+            .filter(|resource| {
+                let name = resource_name_of(&resource.href);
+                let Some(managed) =
+                    crate::sync::ManagedResourceName::parse(&self.inner.source_id, name).ok()
+                else {
+                    return false;
+                };
+                if managed.kind() != crate::sync::ManagedKind::MemberDay {
+                    return true;
+                }
+                resource
+                    .calendar_data
+                    .as_deref()
+                    .and_then(|data| crate::calendar::event_dates(data, timezone))
+                    .is_some_and(|dates| dates.start >= today && dates.start < window_end_exclusive)
+            })
+            .collect())
+    }
+
+    async fn list_calendar_query(
+        &self,
+        body: String,
+    ) -> Result<Vec<super::multistatus::Resource>, Error> {
         let url = self.inner.calendar_url.clone();
         let outcome = self
             .send_with_retries(DavOperation::CalendarQuery, &url, || {
@@ -208,7 +294,7 @@ impl CalDavClient {
                 )
                 .header("Depth", "1")
                 .header("Content-Type", "application/xml; charset=utf-8")
-                .body(CALENDAR_QUERY_REPORT.to_owned())
+                .body(body.clone())
             })
             .await?;
 
@@ -578,6 +664,11 @@ impl CalDavClient {
 /// PROPFIND is not a standard HTTP method constant in the `http` crate.
 fn propfind_method() -> reqwest::Method {
     reqwest::Method::from_bytes(b"PROPFIND").expect("PROPFIND is a valid method token")
+}
+
+/// The trailing file name of a DAV href.
+fn resource_name_of(href: &str) -> &str {
+    href.rsplit('/').next().unwrap_or(href)
 }
 
 #[cfg(test)]

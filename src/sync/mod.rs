@@ -16,7 +16,7 @@ pub mod runner;
 pub use managed_name::{ManagedKind, ManagedResourceName};
 pub use planner::{
     DesiredEvent, PlanInput, PlannedDelete, PlannedUpdate, RenderedEvent, StateObjectKey, SyncPlan,
-    plan_desired_events,
+    plan_member_day_events,
 };
 pub use reconciler::reconcile;
 pub use runner::{SyncOutcome, run_sync_once};

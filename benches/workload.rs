@@ -2,7 +2,9 @@
 
 use chrono::{NaiveDate, TimeZone, Utc};
 use divan::black_box;
-use redmine_nextcloud_sync::domain::{Issue, Reference, TeamMember, calculate_workload};
+use redmine_nextcloud_sync::domain::{
+    Issue, Reference, TeamMember, build_member_day_projection, projection_window,
+};
 
 fn build_issue(index: usize, members: usize) -> Issue {
     let base = Utc
@@ -43,13 +45,14 @@ fn build_team(count: usize) -> Vec<TeamMember> {
 fn run_workload(
     member_count: usize,
     issue_count: usize,
-) -> redmine_nextcloud_sync::domain::WorkloadSnapshot {
+) -> redmine_nextcloud_sync::domain::MemberDayProjection {
     let team = build_team(member_count);
     let issues: Vec<Issue> = (0..issue_count)
         .map(|i| build_issue(i, member_count))
         .collect();
     let today = NaiveDate::from_ymd_opt(2026, 7, 25).expect("date");
-    calculate_workload(&issues, &team, &[3], today)
+    let window = projection_window(today, 4).expect("window");
+    build_member_day_projection(&issues, &team, &[3], &[], window, chrono_tz::Tz::UTC)
 }
 
 #[divan::bench]
