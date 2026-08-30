@@ -3,7 +3,7 @@
 
 //! Orchestrates a single full synchronization cycle.
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeZone, Utc};
 use futures_util::{StreamExt, stream};
 use uuid::Uuid;
 
@@ -14,6 +14,25 @@ use crate::{
     nextcloud::{caldav::CalDavClient, entity_tag::EntityTag},
     state::{ManagedObject, RunCounters, RunRecord, StateRepository},
 };
+
+/// The wall clock used for the midnight guard and the mutation deadline.
+///
+/// The bound is required so a [`Clock`] can cross `tokio::spawn` task
+/// boundaries (the daemon's poll loop).
+pub trait Clock: Send + Sync {
+    /// The current UTC time.
+    fn now(&self) -> DateTime<Utc>;
+}
+
+/// The production clock: real system time.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now(&self) -> DateTime<Utc> {
+        Utc::now()
+    }
+}
 
 use super::{
     planner::{PlanInput, PlannedDelete, PlannedUpdate, RenderedEvent, plan_member_day_events},
@@ -53,6 +72,11 @@ pub struct RunParams<'a> {
     pub colors: &'a ColorPalette,
     /// The timestamp used for `DTSTAMP`/`LAST-MODIFIED` in built events.
     pub dtstamp: DateTime<Utc>,
+    /// Wall clock behind the midnight guard and mutation deadline (injectable
+    /// in tests; production uses [`SystemClock`]).
+    pub clock: &'a dyn Clock,
+    /// The configured per-request timeout; part of the mutation-deadline margin.
+    pub request_timeout_seconds: u64,
 }
 
 /// Runs one complete reconciliation cycle against the live calendar and SQLite.
@@ -71,13 +95,17 @@ pub async fn run_sync_once(
     let state_rows = state.list_managed(params.source_id)?;
     let (plan, projection) = build_plan(params, caldav, &state_rows).await?;
     ensure_same_local_date(params)?;
+    ensure_mutation_deadline(params)?;
     apply_plan(ApplyPlan {
         params,
         caldav,
         state,
         plan,
         projection,
-        run: Some((Uuid::new_v4().to_string(), now_rfc3339())),
+        run: Some((
+            Uuid::new_v4().to_string(),
+            params.clock.now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+        )),
     })
     .await
 }
@@ -158,7 +186,7 @@ async fn build_plan(
     // Current state from the live calendar and from SQLite. Only managed objects
     // (correct prefix) are considered; foreign objects are never touched.
     let current: Vec<crate::nextcloud::multistatus::Resource> = caldav
-        .list_mutable_resources(params.today, params.timezone, window.end_exclusive)
+        .list_mutable_resources(params.today, params.timezone)
         .await?;
     let plan = reconcile(
         params.source_id,
@@ -176,11 +204,42 @@ async fn build_plan(
 /// Refuses to write when the local calendar date has rolled over since the
 /// run started (midnight guard): every planned object date would be stale.
 fn ensure_same_local_date(params: &RunParams<'_>) -> Result<(), Error> {
-    let actual = Utc::now().with_timezone(&params.timezone).date_naive();
+    let actual = params
+        .clock
+        .now()
+        .with_timezone(&params.timezone)
+        .date_naive();
     if actual != params.today {
         return Err(Error::CalendarDateRolledOver {
             expected: params.today.format("%Y-%m-%d").to_string(),
             actual: actual.format("%Y-%m-%d").to_string(),
+        });
+    }
+    Ok(())
+}
+
+/// Refuses to start applying the plan when the local date would roll over
+/// before every in-flight mutation could finish (mutation deadline):
+/// `next local midnight - (request_timeout + 5s)`. A slow cycle must never
+/// begin writing objects dated for a day that is about to pass.
+fn ensure_mutation_deadline(params: &RunParams<'_>) -> Result<(), Error> {
+    let now = params.clock.now();
+    let local_now = now.with_timezone(&params.timezone);
+    let next_midnight = (local_now.date_naive() + chrono::Duration::days(1))
+        .and_hms_opt(0, 0, 0)
+        .and_then(|midnight| params.timezone.from_local_datetime(&midnight).single());
+    let Some(deadline) = next_midnight.map(|midnight| {
+        midnight
+            - chrono::Duration::seconds(
+                i64::try_from(params.request_timeout_seconds).unwrap_or(i64::MAX / 2) + 5,
+            )
+    }) else {
+        return Ok(());
+    };
+    if now >= deadline {
+        return Err(Error::CalendarDateRolledOver {
+            expected: params.today.format("%Y-%m-%d").to_string(),
+            actual: format!("mutation deadline {deadline} reached; waiting for the next cycle"),
         });
     }
     Ok(())
@@ -426,8 +485,4 @@ fn managed_object(source_id: &str, event: &RenderedEvent, etag: EntityTag) -> Ma
         payload_hash: event.desired.payload_hash.clone(),
         sequence: event.sequence,
     }
-}
-
-fn now_rfc3339() -> String {
-    Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string()
 }

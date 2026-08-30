@@ -3,6 +3,7 @@
 
 mod support;
 
+use chrono::Datelike;
 use redmine_nextcloud_sync::error::Error;
 use redmine_nextcloud_sync::nextcloud::EntityTag;
 use wiremock::matchers::{header, method, path_regex};
@@ -128,6 +129,59 @@ async fn list_resources_sends_calendar_query_report_and_returns_all_objects() {
     assert!(body.contains("<c:comp-filter name=\"VCALENDAR\">"));
     assert!(body.contains("<c:comp-filter name=\"VEVENT\"/>"));
     assert!(!body.contains("<d:href/>"));
+}
+
+/// §80: the mutable-window REPORT is a semantic `calendar-query` for VEVENTs
+/// with a start-only time-range pinned to the defensive UTC boundary, asking
+/// for `getetag` + `calendar-data`, authenticated with Basic Auth.
+#[tokio::test]
+async fn list_mutable_resources_sends_start_only_time_range_query() {
+    let server = MockServer::start().await;
+
+    Mock::given(method("REPORT"))
+        .and(header("Depth", "1"))
+        .and(header("Authorization", AUTH))
+        .respond_with(calendar_query_response())
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let client = client(&server.uri());
+    let today = chrono::Utc::now().date_naive();
+    client
+        .list_mutable_resources(today, chrono_tz::Tz::UTC)
+        .await
+        .expect("mutable listing must succeed");
+
+    let requests = server.received_requests().await.expect("request log");
+    assert_eq!(requests.len(), 1);
+    let body = std::str::from_utf8(requests[0].body.as_ref()).expect("XML body");
+    // calendar-query for VEVENTs.
+    assert!(body.contains("<c:calendar-query"));
+    assert!(body.contains("<c:comp-filter name=\"VCALENDAR\">"));
+    assert!(body.contains("<c:comp-filter name=\"VEVENT\">"));
+    // time-range with a start, no end.
+    let previous_day = today - chrono::Duration::days(1);
+    let expected_start = format!(
+        "{:04}-{:02}-{:02}T00:00:00Z",
+        previous_day.year(),
+        previous_day.month(),
+        previous_day.day()
+    );
+    assert!(
+        body.contains(&format!("<c:time-range start=\"{expected_start}\"/>")),
+        "start is the UTC midnight of the day before today; body: {body}"
+    );
+    assert!(!body.contains("end="), "the range must be open-ended");
+    // ETag + full payload are requested.
+    assert!(body.contains("<d:getetag/>"));
+    assert!(body.contains("<c:calendar-data/>"));
+    // Basic Auth is present (checked via the matcher above as well).
+    let auth = requests[0]
+        .headers
+        .get("Authorization")
+        .expect("Authorization header");
+    assert!(auth.to_str().is_ok_and(|value| value.starts_with("Basic ")));
 }
 
 #[tokio::test]

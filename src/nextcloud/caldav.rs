@@ -235,8 +235,8 @@ impl CalDavClient {
     /// Uses a start-only `time-range` (UTC midnight of the day before `today`,
     /// no end) so that past rows are not transferred while stale future rows
     /// survive a horizon shrink. Member-day rows are filtered to managed names
-    /// whose local event date is inside `[today, window_end_exclusive)`;
-    /// legacy objects are returned unfiltered and classified by the planner.
+    /// whose local event date is `>= today`; legacy objects are returned
+    /// unfiltered and classified by the planner.
     ///
     /// # Errors
     ///
@@ -245,7 +245,6 @@ impl CalDavClient {
         &self,
         today: chrono::NaiveDate,
         timezone: chrono_tz::Tz,
-        window_end_exclusive: chrono::NaiveDate,
     ) -> Result<Vec<super::multistatus::Resource>, Error> {
         let previous_day = today
             .checked_sub_days(chrono::Days::new(1))
@@ -258,9 +257,8 @@ impl CalDavClient {
         );
         let filter = MUTABLE_QUERY_TEMPLATE.replace("{}", &mutable_time_range_filter(start_utc));
 
-        Ok(self
-            .list_calendar_query(filter)
-            .await?
+        let all: Vec<super::multistatus::Resource> = self.list_calendar_query(filter).await?;
+        Ok(all
             .into_iter()
             .filter(|resource| {
                 let name = resource_name_of(&resource.href);
@@ -272,11 +270,13 @@ impl CalDavClient {
                 if managed.kind() != crate::sync::ManagedKind::MemberDay {
                     return true;
                 }
+                // Stale future rows (beyond the current horizon) must survive
+                // so they can be deleted; past rows are excluded.
                 resource
                     .calendar_data
                     .as_deref()
                     .and_then(|data| crate::calendar::event_dates(data, timezone))
-                    .is_some_and(|dates| dates.start >= today && dates.start < window_end_exclusive)
+                    .is_some_and(|dates| dates.start >= today)
             })
             .collect())
     }

@@ -16,7 +16,7 @@ use crate::{
     nextcloud::caldav::CalDavClient,
     redmine::Client as RedmineClient,
     state::StateRepository,
-    sync::runner::{RunParams, run_sync_once},
+    sync::runner::{Clock, RunParams, SystemClock, run_sync_once},
     telemetry::global_metrics,
 };
 
@@ -37,6 +37,11 @@ pub struct Runtime {
     pub poll_interval: Duration,
     pub listen_address: String,
     pub timezone: chrono_tz::Tz,
+    /// The configured per-request timeout; part of the mutation-deadline margin.
+    pub request_timeout_seconds: u64,
+    /// Wall clock behind the midnight guard and mutation deadline (injectable
+    /// in tests; production uses [`SystemClock`]).
+    pub clock: Box<dyn Clock + Send + Sync>,
 }
 
 enum Exit {
@@ -76,6 +81,8 @@ pub fn build_runtime(config: &Config) -> Result<Runtime, Error> {
         poll_interval: Duration::from_secs(config.service.poll_interval_seconds),
         listen_address: config.service.listen_address.clone(),
         timezone: config.service.timezone,
+        request_timeout_seconds: config.service.request_timeout_seconds,
+        clock: Box::<SystemClock>::default(),
     })
 }
 
@@ -111,6 +118,8 @@ pub async fn sync_cycle(
         timezone: runtime.timezone,
         colors: &runtime.colors,
         dtstamp,
+        clock: runtime.clock.as_ref(),
+        request_timeout_seconds: runtime.request_timeout_seconds,
     };
 
     let result = run_sync_once(&params, &runtime.caldav, &runtime.state).await;

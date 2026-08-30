@@ -9,14 +9,14 @@
 //! operations. Deletions are only permitted after a *complete* snapshot.
 
 mod managed_name;
-mod planner;
+pub mod planner;
 mod reconciler;
 pub mod runner;
 
 pub use managed_name::{ManagedKind, ManagedResourceName};
 pub use planner::{
     DesiredEvent, PlanInput, PlannedDelete, PlannedUpdate, RenderedEvent, StateObjectKey, SyncPlan,
-    plan_member_day_events,
+    plan_member_day_events, render_desired,
 };
 pub use reconciler::reconcile;
-pub use runner::{SyncOutcome, run_sync_once};
+pub use runner::{Clock, RunParams, SyncOutcome, SystemClock, run_sync_once};

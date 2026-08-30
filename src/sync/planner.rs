@@ -201,6 +201,30 @@ fn desired_from_spec(spec: crate::calendar::EventSpec) -> DesiredEvent {
     DesiredEvent { payload_hash, spec }
 }
 
+/// Renders a desired event at `sequence` for the given `dtstamp`.
+///
+/// Test support: lets fixtures replay exactly what a previous cycle wrote,
+/// so a second identical run is observable as a no-op.
+///
+/// # Errors
+///
+/// Returns [`crate::error::Error::CalendarPayload`] if the event cannot be
+/// rendered to iCalendar.
+pub fn render_desired(
+    event: &DesiredEvent,
+    sequence: u32,
+    dtstamp: chrono::DateTime<chrono::Utc>,
+) -> Result<RenderedEvent, crate::error::Error> {
+    let payload = event.spec.render(dtstamp, sequence).map_err(|error| {
+        crate::error::Error::CalendarPayload(format!("{}: {error}", event.name()))
+    })?;
+    Ok(RenderedEvent {
+        desired: event.clone(),
+        sequence,
+        ics: payload.ics,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use chrono::{TimeZone, Utc};

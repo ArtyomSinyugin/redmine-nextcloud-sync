@@ -9,7 +9,7 @@ use redmine_nextcloud_sync::{
     config::{NextcloudConfig, RedmineConfig, ServiceConfig},
     domain::{Issue, Reference, TeamMember},
     nextcloud::caldav::CalDavClient,
-    sync::runner::RunParams,
+    sync::{Clock, RunParams},
 };
 use url::Url;
 
@@ -30,6 +30,9 @@ pub struct OwnedRunParams {
     pub timezone: chrono_tz::Tz,
     pub colors: ColorPalette,
     pub dtstamp: chrono::DateTime<Utc>,
+    /// The wall clock behind the midnight guard and mutation deadline.
+    pub clock: Box<dyn Clock + Send + Sync>,
+    pub request_timeout_seconds: u64,
 }
 
 impl OwnedRunParams {
@@ -46,8 +49,43 @@ impl OwnedRunParams {
             timezone: self.timezone,
             colors: &self.colors,
             dtstamp: self.dtstamp,
+            clock: self.clock.as_ref(),
+            request_timeout_seconds: self.request_timeout_seconds,
         }
     }
+}
+
+/// A deterministic test clock: starts at `now` and advances by the configured
+/// step on every `now()` call, so tests can pin "plan built at T, apply at T+step".
+#[derive(Debug)]
+pub struct SteppingClock {
+    now: std::sync::Mutex<chrono::DateTime<Utc>>,
+    step: chrono::Duration,
+}
+
+impl SteppingClock {
+    /// Creates a clock starting at `now` that advances by `step` per read.
+    #[must_use]
+    pub fn new(now: chrono::DateTime<Utc>, step: chrono::Duration) -> Self {
+        Self {
+            now: std::sync::Mutex::new(now),
+            step,
+        }
+    }
+}
+
+impl Clock for SteppingClock {
+    fn now(&self) -> chrono::DateTime<Utc> {
+        let mut current = self.now.lock().expect("clock is not poisoned");
+        *current += self.step;
+        *current
+    }
+}
+
+/// The default test clock: frozen at the real current time (the midnight guard
+/// and mutation deadline therefore pass for a `today` taken from it).
+pub fn system_clock() -> Box<dyn Clock + Send + Sync> {
+    Box::new(redmine_nextcloud_sync::sync::SystemClock)
 }
 
 pub fn service_config() -> ServiceConfig {
@@ -131,6 +169,33 @@ pub fn reference(id: u64, name: &str) -> Reference {
 }
 
 /// An issue with a single due date in July 2026.
+/// An issue with an explicit assignee and arbitrary dates.
+pub fn dated_issue(
+    id: u64,
+    assignee: u64,
+    status_id: u64,
+    status_name: &str,
+    start_date: Option<NaiveDate>,
+    due_date: Option<NaiveDate>,
+) -> Issue {
+    Issue {
+        id,
+        project: reference(12, "P"),
+        status: reference(status_id, status_name),
+        assigned_to: Some(reference(assignee, "A")),
+        start_date,
+        due_date,
+        created_on: Utc
+            .with_ymd_and_hms(2026, 7, 15, 10, 0, 0)
+            .single()
+            .expect("valid timestamp"),
+        updated_on: Utc
+            .with_ymd_and_hms(2026, 7, 20, 10, 0, 0)
+            .single()
+            .expect("valid timestamp"),
+    }
+}
+
 pub fn issue(id: u64, assignee: Option<u64>, due_day: Option<u32>) -> Issue {
     issue_with_status(id, assignee, 3, "В работе", due_day)
 }
@@ -192,6 +257,35 @@ pub fn xml_escape(text: &str) -> String {
     text.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
+}
+
+/// A `calendar-query` REPORT listing of exact rendered payloads. Member-day
+/// rows are replayed with their own UID, DTSTART and SEQUENCE, so a second
+/// identical run is observable as a no-op; other names fall back to the
+/// minimal owned payload.
+pub fn listing_response_with_payloads(entries: &[(String, String)]) -> wiremock::ResponseTemplate {
+    use std::fmt::Write;
+    let mut body =
+        String::from("<?xml version=\"1.0\" encoding=\"utf-8\"?><d:multistatus xmlns:d=\"DAV:\">");
+    body.push_str("<d:response><d:href>/remote.php/dav/calendars/redmine-sync/team/</d:href>");
+    body.push_str(
+        "<d:propstat><d:prop><d:getetag>\"cal\"</d:getetag></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>",
+    );
+    for (name, data) in entries {
+        let _ = write!(
+            body,
+            "<d:response><d:href>/remote.php/dav/calendars/redmine-sync/team/{name}</d:href>"
+        );
+        let data = xml_escape(data);
+        let _ = write!(
+            body,
+            "<d:propstat><d:prop><d:getetag>\"e1\"</d:getetag><d:getcontenttype>text/calendar</d:getcontenttype><c:calendar-data xmlns:c=\"urn:ietf:params:xml:ns:caldav\">{data}</c:calendar-data></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>",
+        );
+    }
+    body.push_str("</d:multistatus>");
+    wiremock::ResponseTemplate::new(207)
+        .insert_header("Content-Type", "application/xml; charset=utf-8")
+        .set_body_string(body)
 }
 
 /// A `calendar-query` REPORT listing of the given resource names (ETag + full calendar-data).
