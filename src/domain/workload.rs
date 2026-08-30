@@ -136,6 +136,10 @@ mod tests {
             }),
             start_date: None,
             due_date: due.map(date),
+            created_on: Utc
+                .with_ymd_and_hms(2026, 7, 15, 10, 0, 0)
+                .single()
+                .expect("test timestamp must be valid"),
             updated_on: Utc
                 .with_ymd_and_hms(2026, 7, 20, 10, 0, 0)
                 .single()

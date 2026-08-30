@@ -529,6 +529,7 @@ mod tests {
             }),
             start_date: start,
             due_date: due,
+            created_on: timestamp(),
             updated_on: timestamp(),
         }
     }

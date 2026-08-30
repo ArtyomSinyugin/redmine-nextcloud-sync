@@ -427,6 +427,10 @@ mod tests {
             "assigned_to": {"id": 17, "name": "Ivan"},
             "start_date": null,
             "due_date": null,
+            "created_on": Utc.with_ymd_and_hms(2026, 7, 10, 9, 0, 0)
+                .single()
+                .expect("valid timestamp")
+                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
             "updated_on": Utc.with_ymd_and_hms(2026, 7, 13, 9, 0, 0)
                 .single()
                 .expect("valid timestamp")
@@ -792,6 +796,7 @@ mod tests {
                     "status": {"id": 3, "name": "S"},
                     "start_date": "13/07/2026",
                     "due_date": null,
+                    "created_on": "2026-07-10T09:00:00.000Z",
                     "updated_on": "2026-07-13T09:00:00.000Z"
                 }],
                 "total_count": 1,

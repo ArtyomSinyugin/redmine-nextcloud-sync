@@ -45,7 +45,9 @@ fn issues_page(offset: u64, total: u64) -> ResponseTemplate {
                 "assigned_to": {"id": 17, "name": "Ivan"},
                 "start_date": null,
                 "due_date": null,
-                "updated_on": "2026-07-20T10:00:00Z"
+                "created_on": "2026-07-15T10:00:00Z",
+                "created_on": "2026-07-15T10:00:00Z",
+            "updated_on": "2026-07-20T10:00:00Z"
             })
         })
         .collect();
@@ -166,6 +168,8 @@ async fn counted_page(
             "assigned_to": {"id": 17, "name": "Ivan"},
             "start_date": null,
             "due_date": null,
+            "created_on": "2026-07-15T10:00:00Z",
+                "created_on": "2026-07-15T10:00:00Z",
             "updated_on": "2026-07-20T10:00:00Z"
         }],
         "total_count": 2,

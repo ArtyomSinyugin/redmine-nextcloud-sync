@@ -16,6 +16,7 @@ pub struct Issue {
     pub assigned_to: Option<Reference>,
     pub start_date: Option<NaiveDate>,
     pub due_date: Option<NaiveDate>,
+    pub created_on: DateTime<Utc>,
     pub updated_on: DateTime<Utc>,
 }
 
@@ -107,6 +108,10 @@ mod tests {
             assigned_to: None,
             start_date,
             due_date,
+            created_on: Utc
+                .with_ymd_and_hms(2026, 7, 10, 9, 0, 0)
+                .single()
+                .expect("test timestamp must be valid"),
             updated_on: Utc
                 .with_ymd_and_hms(2026, 7, 13, 9, 0, 0)
                 .single()

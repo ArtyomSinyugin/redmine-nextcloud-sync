@@ -25,6 +25,7 @@ fn build_issue(index: usize, members: usize) -> Issue {
         }),
         start_date: None,
         due_date: Some(NaiveDate::from_ymd_opt(2026, 7, 24).expect("date")),
+        created_on: base,
         updated_on: base,
     }
 }

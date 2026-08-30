@@ -11,6 +11,8 @@ use thiserror::Error;
 use url::Url;
 
 const MAX_PAGE_SIZE: u16 = 100;
+const DEFAULT_CALENDAR_DAYS_AHEAD: u16 = 30;
+const MAX_CALENDAR_DAYS_AHEAD: u16 = 366;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -40,6 +42,9 @@ pub struct ServiceConfig {
     pub state_path: PathBuf,
     #[serde(default = "default_listen_address")]
     pub listen_address: String,
+    /// Number of future days (beyond today) rendered as mutable member-day rows.
+    #[serde(default = "default_calendar_days_ahead")]
+    pub calendar_days_ahead: u16,
     #[serde(default)]
     pub dry_run: bool,
     #[serde(default)]
@@ -222,11 +227,6 @@ impl Config {
         if !self.nextcloud.calendar_url.path().ends_with('/') {
             return Err(validation("nextcloud.calendar_url must end with '/'"));
         }
-        if self.redmine.in_progress_status_ids.is_empty() {
-            return Err(validation(
-                "redmine.in_progress_status_ids must not be empty",
-            ));
-        }
         validate_status_ids(
             "in_progress_status_ids",
             &self.redmine.in_progress_status_ids,
@@ -249,6 +249,11 @@ impl Config {
                     "redmine status id {id} is present in both in_progress_status_ids and additional_calendar_status_ids"
                 )));
             }
+        }
+        if self.service.calendar_days_ahead > MAX_CALENDAR_DAYS_AHEAD {
+            return Err(validation(format!(
+                "service.calendar_days_ahead must be between 0 and {MAX_CALENDAR_DAYS_AHEAD}"
+            )));
         }
         if !(1..=MAX_PAGE_SIZE).contains(&self.redmine.page_size) {
             return Err(validation(format!(
@@ -462,6 +467,10 @@ const fn default_max_parallel_requests() -> usize {
     4
 }
 
+const fn default_calendar_days_ahead() -> u16 {
+    DEFAULT_CALENDAR_DAYS_AHEAD
+}
+
 fn default_state_path() -> PathBuf {
     PathBuf::from("/var/lib/redmine-nextcloud-sync/state.sqlite3")
 }
@@ -534,10 +543,37 @@ display_name = "Иван Иванов"
         assert_eq!(config.service.request_timeout_seconds, 20);
         assert_eq!(config.service.shutdown_timeout_seconds, 45);
         assert_eq!(config.service.max_parallel_requests, 4);
+        assert_eq!(config.service.calendar_days_ahead, 30);
         assert_eq!(config.redmine.page_size, 100);
         assert_eq!(config.colors.free, "#607D8B");
         assert!(config.team.members[0].enabled);
         assert!(!config.service.development_allow_http);
+    }
+
+    #[test]
+    fn calendar_days_ahead_validation() {
+        let temp = tempdir().expect("temporary directory must be created");
+        let base = valid_toml(&temp.path().join("state.sqlite3"));
+
+        for (value, valid) in [(0u16, true), (30, true), (366, true), (367, false)] {
+            // The field belongs to [service]; insert it under the section header.
+            let source = base.replace(
+                "timezone = \"Europe/Moscow\"",
+                &format!("timezone = \"Europe/Moscow\"\ncalendar_days_ahead = {value}"),
+            );
+            let config: Config = toml::from_str(&source).expect("configuration parses");
+            if valid {
+                assert!(
+                    config.validate().is_ok(),
+                    "case {value}: expected valid configuration"
+                );
+            } else {
+                assert!(
+                    matches!(config.validate(), Err(ConfigError::Validation(_))),
+                    "case {value}: expected invalid configuration"
+                );
+            }
+        }
     }
 
     #[test]

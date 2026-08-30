@@ -266,6 +266,10 @@ mod tests {
             }),
             start_date: None,
             due_date: Some(NaiveDate::from_ymd_opt(2026, 7, due_day).expect("date")),
+            created_on: Utc
+                .with_ymd_and_hms(2026, 7, 15, 10, 0, 0)
+                .single()
+                .expect("ts"),
             updated_on: Utc
                 .with_ymd_and_hms(2026, 7, 20, 10, 0, 0)
                 .single()

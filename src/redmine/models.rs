@@ -27,6 +27,7 @@ pub struct IssueDto {
     pub start_date: Option<NaiveDate>,
     #[serde(default, deserialize_with = "deserialize_optional_date")]
     pub due_date: Option<NaiveDate>,
+    pub created_on: DateTime<Utc>,
     pub updated_on: DateTime<Utc>,
 }
 
@@ -64,6 +65,7 @@ impl IssueDto {
             assigned_to: self.assigned_to.map(ReferenceDto::into_domain),
             start_date: self.start_date,
             due_date: self.due_date,
+            created_on: self.created_on,
             updated_on: self.updated_on,
         }
     }
@@ -114,6 +116,7 @@ mod tests {
                 "assigned_to": {"id": 17, "name": "Ivan Ivanov"},
                 "start_date": "2026-07-13",
                 "due_date": "2026-07-24",
+                "created_on": "2026-07-10T08:30:00.000Z",
                 "updated_on": "2026-07-13T09:00:00.000Z"
             }],
             "total_count": 1,
@@ -125,6 +128,12 @@ mod tests {
         let issue = parsed.issues[0].clone().into_domain();
         assert_eq!(issue.id, 381);
         assert_eq!(issue.project.name, "Orchestra");
+        assert_eq!(
+            issue.created_on,
+            DateTime::parse_from_rfc3339("2026-07-10T08:30:00.000Z")
+                .expect("valid timestamp")
+                .with_timezone(&Utc)
+        );
         assert_eq!(
             issue.due_date,
             Some(chrono::NaiveDate::from_ymd_opt(2026, 7, 24).expect("valid date"))
@@ -146,6 +155,7 @@ mod tests {
                 "custom_fields": {"password": "nope"},
                 "start_date": null,
                 "due_date": null,
+                "created_on": "2026-07-10T08:30:00.000Z",
                 "updated_on": "2026-07-13T09:00:00.000Z"
             }],
             "total_count": 1
@@ -167,6 +177,7 @@ mod tests {
                 "status": {"id": 3, "name": "S"},
                 "start_date": "",
                 "due_date": "",
+                "created_on": "2026-07-10T08:30:00.000Z",
                 "updated_on": "2026-07-13T09:00:00.000Z"
             }],
             "total_count": 1
@@ -186,6 +197,7 @@ mod tests {
                 "status": {"id": 3, "name": "S"},
                 "start_date": "13/07/2026",
                 "due_date": null,
+                "created_on": "2026-07-10T08:30:00.000Z",
                 "updated_on": "2026-07-13T09:00:00.000Z"
             }],
             "total_count": 1

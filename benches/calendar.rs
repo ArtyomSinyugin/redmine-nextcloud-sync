@@ -27,6 +27,10 @@ fn issue() -> Issue {
         }),
         start_date: Some(NaiveDate::from_ymd_opt(2026, 7, 13).expect("date")),
         due_date: Some(NaiveDate::from_ymd_opt(2026, 7, 24).expect("date")),
+        created_on: Utc
+            .with_ymd_and_hms(2026, 7, 10, 9, 0, 0)
+            .single()
+            .expect("timestamp"),
         updated_on: Utc
             .with_ymd_and_hms(2026, 7, 13, 9, 0, 0)
             .single()

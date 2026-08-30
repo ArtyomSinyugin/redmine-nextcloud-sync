@@ -52,6 +52,7 @@ pub fn service_config() -> ServiceConfig {
         request_timeout_seconds: 20,
         shutdown_timeout_seconds: 45,
         max_parallel_requests: 4,
+        calendar_days_ahead: 30,
         state_path: std::path::PathBuf::from("/tmp/state.sqlite3"),
         listen_address: "127.0.0.1:9187".to_owned(),
         dry_run: false,
@@ -143,6 +144,10 @@ pub fn issue_with_status(
         assigned_to: assignee.map(|id| reference(id, "A")),
         start_date: None,
         due_date: due_day.and_then(|day| NaiveDate::from_ymd_opt(2026, 7, day)),
+        created_on: Utc
+            .with_ymd_and_hms(2026, 7, 15, 10, 0, 0)
+            .single()
+            .expect("valid timestamp"),
         updated_on: Utc
             .with_ymd_and_hms(2026, 7, 20, 10, 0, 0)
             .single()
