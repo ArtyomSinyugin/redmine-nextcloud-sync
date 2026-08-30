@@ -13,7 +13,8 @@ use crate::{
 /// The inputs required to compute a sync plan for one cycle.
 pub struct PlanInput<'a> {
     pub source_id: &'a str,
-    pub redmine_base_url: &'a str,
+    /// Normalized Redmine base URL (trailing slash) for issue links.
+    pub redmine_base_url: &'a url::Url,
     pub issues: &'a [Issue],
     pub team: &'a [TeamMember],
     pub in_progress_status_ids: &'a [u64],
@@ -119,11 +120,13 @@ pub fn plan_desired_events(
 
     for member_workload in &snapshot.members {
         let level = member_workload.level;
-        let active_count = member_workload.issue_indices.len();
-        let active_issue_ids: Vec<u64> = member_workload
-            .issue_indices
+        let in_progress_count = member_workload.in_progress_issue_count;
+        // Temporary reference collection for the summary; it keeps the
+        // snapshot's issue-id order and avoids a second domain snapshot.
+        let tracked_issues: Vec<&Issue> = member_workload
+            .tracked_issue_indices
             .iter()
-            .map(|&position| issues[position].id)
+            .map(|&position| &issues[position])
             .collect();
 
         // One daily summary event per enabled member, even at zero load.
@@ -136,7 +139,8 @@ pub fn plan_desired_events(
         };
         let summary = build_member_summary_event(
             &member_workload.member,
-            &active_issue_ids,
+            &tracked_issues,
+            in_progress_count,
             member_workload.overdue_issue_count,
             input.today,
             input.colors,
@@ -145,8 +149,8 @@ pub fn plan_desired_events(
         .map_err(|error| crate::error::Error::CalendarPayload(error.to_string()))?;
         desired.push(desired_from_spec(summary));
 
-        // One task event per active issue that has a valid date range.
-        for &position in &member_workload.issue_indices {
+        // One task event per tracked issue that has a valid date range.
+        for &position in &member_workload.tracked_issue_indices {
             let issue = &issues[position];
             let overdue = is_overdue(issue, input.today, input.in_progress_status_ids);
             let task_ctx = RenderContext {
@@ -156,11 +160,13 @@ pub fn plan_desired_events(
                 last_modified: input.dtstamp,
                 sequence: 0,
             };
+            let is_in_progress = input.in_progress_status_ids.contains(&issue.status.id);
             match build_task_event(
                 issue,
                 &member_workload.member,
                 level,
-                active_count,
+                in_progress_count,
+                is_in_progress,
                 overdue,
                 input.colors,
                 task_ctx,
@@ -219,6 +225,15 @@ mod tests {
     }
 
     fn issue(id: u64, assignee: Option<u64>, due: Option<NaiveDate>) -> Issue {
+        issue_with_status(id, assignee, 3, due)
+    }
+
+    fn issue_with_status(
+        id: u64,
+        assignee: Option<u64>,
+        status_id: u64,
+        due: Option<NaiveDate>,
+    ) -> Issue {
         Issue {
             id,
             project: Reference {
@@ -226,8 +241,8 @@ mod tests {
                 name: "P".into(),
             },
             status: Reference {
-                id: 3,
-                name: "В работе".into(),
+                id: status_id,
+                name: format!("Status {status_id}"),
             },
             assigned_to: assignee.map(|id| Reference {
                 id,
@@ -247,7 +262,9 @@ mod tests {
         let team = vec![member(17)];
         let input = PlanInput {
             source_id: "alt-orchestra",
-            redmine_base_url: "https://redmine.example.test",
+            redmine_base_url: &crate::redmine::normalize_base_url(
+                &"https://redmine.example.test".parse().expect("valid URL"),
+            ),
             issues,
             team: &team,
             in_progress_status_ids: &[3],
@@ -258,8 +275,14 @@ mod tests {
                 .single()
                 .expect("ts"),
         };
-        let snapshot = crate::domain::calculate_workload(issues, &team, date(25));
+        let snapshot = crate::domain::calculate_workload(issues, &team, &[3], date(25));
         plan_desired_events(&input, &snapshot)
+    }
+
+    fn task_of(plan: &[DesiredEvent]) -> &DesiredEvent {
+        plan.iter()
+            .find(|e| e.kind() == crate::sync::ManagedKind::Task)
+            .expect("task event")
     }
 
     fn plan(issues: &[Issue]) -> Vec<DesiredEvent> {
@@ -272,6 +295,87 @@ mod tests {
         assert_eq!(plan.len(), 1);
         assert_eq!(plan[0].kind(), crate::sync::ManagedKind::MemberSummary);
         assert!(plan[0].spec.summary.contains("свободен (0)"));
+    }
+
+    #[test]
+    fn plans_all_tracked_statuses_with_wip_from_in_progress_only() {
+        // One member, five tracked issues across different statuses; only one
+        // is in progress, so the load level stays Low and every issue keeps a
+        // distinct stable resource name/UID.
+        let issues = vec![
+            issue_with_status(101, Some(17), 3, Some(date(24))), // in progress
+            issue_with_status(102, Some(17), 1, Some(date(24))),
+            issue_with_status(103, Some(17), 4, Some(date(24))),
+            issue_with_status(104, Some(17), 5, Some(date(24))),
+            issue_with_status(105, Some(17), 6, Some(date(24))),
+        ];
+        let plan = plan(&issues);
+
+        assert_eq!(plan.len(), 6, "five task events + one summary");
+        let names: Vec<&str> = plan.iter().map(DesiredEvent::name).collect();
+        let uids: Vec<&str> = plan.iter().map(DesiredEvent::uid).collect();
+        assert_eq!(
+            names.len(),
+            names
+                .into_iter()
+                .collect::<std::collections::HashSet<_>>()
+                .len()
+        );
+        assert_eq!(
+            uids.len(),
+            uids.into_iter()
+                .collect::<std::collections::HashSet<_>>()
+                .len()
+        );
+
+        let in_progress = task_of(&plan);
+        assert_eq!(in_progress.object_id(), 101);
+        assert!(in_progress.spec.summary.contains("Status 3"));
+        assert!(in_progress.spec.summary.contains("низкая загрузка (1)"));
+        let display_only = plan
+            .iter()
+            .find(|e| e.object_id() == 102)
+            .expect("display-only task");
+        assert!(display_only.spec.summary.contains("Status 1"));
+        assert!(
+            !display_only.spec.summary.contains("загрузка"),
+            "display-only summary must not claim WIP"
+        );
+    }
+
+    #[test]
+    fn issue_url_appears_in_summary_description_and_url_property() {
+        let issues = vec![issue(4352, Some(17), Some(date(24)))];
+        let plan = plan(&issues);
+        let task = task_of(&plan);
+        let expected = "https://redmine.example.test/issues/4352";
+        assert!(task.spec.summary.contains(expected));
+        assert!(task.spec.description.contains(expected));
+        assert_eq!(task.spec.url.as_deref(), Some(expected));
+
+        let summary = plan
+            .iter()
+            .find(|e| e.kind() == crate::sync::ManagedKind::MemberSummary)
+            .expect("summary");
+        assert!(summary.spec.description.contains(expected));
+    }
+
+    #[test]
+    fn undated_tracked_issue_stays_in_summary_without_task_event() {
+        let issues = vec![issue_with_status(4370, Some(17), 1, None)];
+        let plan = plan(&issues);
+
+        assert_eq!(plan.len(), 1, "no task VEVENT for an undated issue");
+        let summary = &plan[0];
+        assert_eq!(summary.kind(), crate::sync::ManagedKind::MemberSummary);
+        assert!(summary.spec.description.contains("Status 1"));
+        assert!(
+            summary
+                .spec
+                .description
+                .contains("https://redmine.example.test/issues/4370")
+        );
+        assert!(summary.spec.description.contains("даты не указаны"));
     }
 
     #[test]

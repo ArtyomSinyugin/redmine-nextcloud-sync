@@ -135,7 +135,7 @@ async fn single_page_snapshot_performs_one_request() {
     let client = support::redmine_client(&server.uri());
 
     client
-        .fetch_active_issues()
+        .fetch_tracked_issues()
         .await
         .expect("snapshot must succeed");
 }
@@ -198,7 +198,7 @@ async fn public_snapshot_uses_one_global_request_limit() {
         None,
     )
     .expect("client");
-    let issues = client.fetch_active_issues().await.expect("snapshot");
+    let issues = client.fetch_tracked_issues().await.expect("snapshot");
     assert_eq!(issues.len(), 8);
     let maximum = counters.maximum.load(Ordering::SeqCst);
     assert!((2..=3).contains(&maximum), "maximum concurrency: {maximum}");
@@ -236,7 +236,7 @@ async fn public_snapshot_cancels_sibling_queries_after_an_error() {
     )
     .expect("client");
     let started = std::time::Instant::now();
-    assert!(client.fetch_active_issues().await.is_err());
+    assert!(client.fetch_tracked_issues().await.is_err());
     assert!(started.elapsed() < Duration::from_millis(500));
     server.abort();
 }

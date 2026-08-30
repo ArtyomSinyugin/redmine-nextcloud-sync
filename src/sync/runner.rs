@@ -33,7 +33,8 @@ pub struct SyncOutcome {
 /// Parameters for one reconciliation cycle.
 pub struct RunParams<'a> {
     pub source_id: &'a str,
-    pub redmine_base_url: &'a str,
+    /// Normalized Redmine base URL (trailing slash) for issue links.
+    pub redmine_base_url: &'a url::Url,
     pub issues: &'a [Issue],
     pub team: &'a [TeamMember],
     pub in_progress_status_ids: &'a [u64],
@@ -95,7 +96,12 @@ async fn build_plan(
     caldav: &CalDavClient,
     state_rows: &[ManagedObject],
 ) -> Result<(super::planner::SyncPlan, WorkloadSnapshot), Error> {
-    let workload = calculate_workload(params.issues, params.team, params.today);
+    let workload = calculate_workload(
+        params.issues,
+        params.team,
+        params.in_progress_status_ids,
+        params.today,
+    );
     let desired = plan_desired_events(
         &PlanInput {
             source_id: params.source_id,

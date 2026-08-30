@@ -2,6 +2,9 @@
 
 use chrono::{NaiveDate, TimeZone, Utc};
 use divan::black_box;
+use std::sync::OnceLock;
+use url::Url;
+
 use redmine_nextcloud_sync::{
     calendar::ColorPalette,
     domain::{Issue, Reference, TeamMember},
@@ -57,6 +60,8 @@ fn colors() -> ColorPalette {
     }
 }
 
+static BASE_URL: OnceLock<Url> = OnceLock::new();
+
 /// Plans `count` task events and reconciles them against an empty calendar.
 fn run_reconciliation(count: usize) {
     let members = count.min(50);
@@ -64,7 +69,8 @@ fn run_reconciliation(count: usize) {
     let issues: Vec<Issue> = (0..count).map(|i| build_issue(i, members)).collect();
     let input = PlanInput {
         source_id: SOURCE,
-        redmine_base_url: "https://r.test",
+        redmine_base_url: BASE_URL
+            .get_or_init(|| Url::parse("https://r.test/").expect("valid URL")),
         issues: &issues,
         team: &team,
         in_progress_status_ids: &[3],
@@ -75,7 +81,12 @@ fn run_reconciliation(count: usize) {
             .single()
             .expect("timestamp"),
     };
-    let snapshot = redmine_nextcloud_sync::domain::calculate_workload(&issues, &team, input.today);
+    let snapshot = redmine_nextcloud_sync::domain::calculate_workload(
+        &issues,
+        &team,
+        input.in_progress_status_ids,
+        input.today,
+    );
     let desired = plan_desired_events(&input, &snapshot).expect("valid plan");
 
     // Second run: identical state -> no-op path (the hot case in production).

@@ -19,7 +19,8 @@ pub const CALDAV_AUTH: &str = "Basic cmVkbWluZS1zeW5jOnRlc3QtcGFzc3dvcmQ=";
 
 pub struct OwnedRunParams {
     pub source_id: String,
-    pub redmine_base_url: String,
+    /// Normalized Redmine base URL (trailing slash).
+    pub redmine_base_url: Url,
     pub issues: Vec<Issue>,
     pub team: Vec<TeamMember>,
     pub in_progress_status_ids: Vec<u64>,

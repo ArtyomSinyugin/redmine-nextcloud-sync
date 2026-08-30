@@ -15,6 +15,22 @@ pub fn normalize_base_url(base: &url::Url) -> url::Url {
     normalized
 }
 
+/// Builds the canonical issue URL from a (already normalized) base URL.
+///
+/// # Panics
+///
+/// Panics if `base` is not an absolute URL; all call sites pass URLs parsed
+/// and validated from configuration, so this cannot happen in practice.
+#[must_use]
+pub fn issue_url(base: &url::Url, issue_id: u64) -> url::Url {
+    // The caller passes an already-normalized base URL (trailing slash), so
+    // `join` resolves the relative reference against it without dropping a path
+    // segment. Re-parsing the result would only mask a regression in that
+    // contract.
+    base.join(&format!("issues/{issue_id}"))
+        .expect("base URL is absolute")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -41,6 +57,22 @@ mod tests {
             assert_eq!(
                 normalized.join("issue_statuses.json").expect("join").path(),
                 format!("{}issue_statuses.json", normalized.path())
+            );
+        }
+    }
+
+    #[test]
+    fn builds_issue_urls_for_root_and_subpath_bases() {
+        for base in [
+            "https://myredmine.ru",
+            "https://myredmine.ru/",
+            "https://host.example/redmine",
+            "https://host.example/redmine/",
+        ] {
+            let normalized = normalize_base_url(&base.parse().expect("URL"));
+            assert_eq!(
+                issue_url(&normalized, 4352),
+                normalized.join("issues/4352").expect("join")
             );
         }
     }

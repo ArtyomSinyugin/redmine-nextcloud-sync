@@ -10,7 +10,7 @@ use redmine_nextcloud_sync::{
     config::Config,
     daemon,
     nextcloud::caldav::CalDavClient,
-    redmine::Client as RedmineClient,
+    redmine::{Client as RedmineClient, IssueStatusDto},
     state::{ManagedObject, StateRepository},
     sync::runner::{RunParams, run_sync_dry_run, run_sync_once},
 };
@@ -92,7 +92,7 @@ async fn main() -> Result<()> {
         }
         Command::ListActiveAssignees => {
             let app = Application::from_config(&config, ApplicationMode::RedmineOnly)?;
-            list_active_assignees(app.redmine).await?;
+            list_active_assignees(&app.redmine, &app.in_progress_status_ids).await?;
         }
     }
 
@@ -115,8 +115,10 @@ struct Application {
     caldav: Option<CalDavClient>,
     state: StateAccess,
     source_id: String,
-    redmine_base_url: String,
+    /// Normalized Redmine base URL (trailing slash) for issue links.
+    redmine_base_url: url::Url,
     in_progress_status_ids: Vec<u64>,
+    additional_calendar_status_ids: Vec<u64>,
     team: Vec<redmine_nextcloud_sync::domain::TeamMember>,
     colors: redmine_nextcloud_sync::calendar::ColorPalette,
     timezone: chrono_tz::Tz,
@@ -152,9 +154,9 @@ impl Application {
             source_id: config.service.source_id.clone(),
             redmine_base_url: redmine_nextcloud_sync::redmine::normalize_base_url(
                 &config.redmine.base_url,
-            )
-            .to_string(),
+            ),
             in_progress_status_ids: config.redmine.in_progress_status_ids.clone(),
+            additional_calendar_status_ids: config.redmine.additional_calendar_status_ids.clone(),
             team: config.team_members(),
             colors: config.color_palette(),
             timezone: config.service.timezone,
@@ -183,7 +185,7 @@ async fn sync_once(app: &Application, dry_run: bool) -> Result<()> {
         .caldav
         .as_ref()
         .context("sync requires the Nextcloud client")?;
-    let issues = app.redmine.fetch_active_issues().await?;
+    let issues = app.redmine.fetch_tracked_issues().await?;
     let dtstamp = chrono::Utc::now();
     let params = RunParams {
         source_id: &app.source_id,
@@ -216,10 +218,11 @@ async fn sync_once(app: &Application, dry_run: bool) -> Result<()> {
         );
         for member in &outcome.workload.members {
             println!(
-                "  member {} {}: active={} overdue={} load={:?}",
+                "  member {} {}: tracked={} active={} overdue={} load={:?}",
                 member.member.redmine_user_id,
                 member.member.display_name,
-                member.issue_indices.len(),
+                member.tracked_issue_indices.len(),
+                member.in_progress_issue_count,
                 member.overdue_issue_count,
                 member.level
             );
@@ -243,46 +246,59 @@ async fn check(app: &Application, write_test: bool) -> Result<()> {
     println!("configuration: ok");
     println!("secrets: api_key=[REDACTED] app_password=[REDACTED]");
 
-    match app.redmine.fetch_issue_statuses().await {
-        Ok(statuses) => {
-            println!("redmine: reachable, {} statuses visible", statuses.len());
-            let missing: Vec<u64> = app
-                .in_progress_status_ids
-                .iter()
-                .copied()
-                .filter(|configured| !statuses.iter().any(|status| status.id == *configured))
-                .collect();
-            if !missing.is_empty() {
-                bail!("configured Redmine status IDs are not visible: {missing:?}");
-            }
-        }
-        Err(error) => bail!("redmine check failed: {error}"),
-    }
+    let statuses = app
+        .redmine
+        .fetch_issue_statuses()
+        .await
+        .map_err(|error| anyhow::anyhow!("redmine check failed: {error}"))?;
+    println!("redmine: reachable, {} statuses visible", statuses.len());
+    report_status_ids(
+        &app.in_progress_status_ids,
+        &statuses,
+        "in-progress status IDs",
+    )?;
+    report_status_ids(
+        &app.additional_calendar_status_ids,
+        &statuses,
+        "additional calendar status IDs",
+    )?;
 
     let issues = app
         .redmine
-        .fetch_active_issues()
+        .fetch_tracked_issues()
         .await
         .map_err(|error| anyhow::anyhow!("redmine snapshot check failed: {error}"))?;
     let today = chrono::Utc::now().with_timezone(&app.timezone).date_naive();
-    let workload = redmine_nextcloud_sync::domain::calculate_workload(&issues, &app.team, today);
-    let matched = workload
+    let workload = redmine_nextcloud_sync::domain::calculate_workload(
+        &issues,
+        &app.team,
+        &app.in_progress_status_ids,
+        today,
+    );
+    let tracked_in_team = workload
         .members
         .iter()
-        .map(|member| member.issue_indices.len())
+        .map(|member| member.tracked_issue_indices.len())
+        .sum::<usize>();
+    let in_progress_in_team = workload
+        .members
+        .iter()
+        .map(|member| member.in_progress_issue_count)
         .sum::<usize>();
     println!(
-        "redmine snapshot: fetched={} matched_team={} outside_team={} unassigned={}",
+        "redmine snapshot: tracked_total={} tracked_in_team={} in_progress_in_team={} additional_in_team={} outside_team={} unassigned={}",
         issues.len(),
-        matched,
+        tracked_in_team,
+        in_progress_in_team,
+        tracked_in_team - in_progress_in_team,
         workload.diagnostics.issues_outside_team,
         workload.diagnostics.issues_unassigned
     );
     if issues.is_empty() {
         println!(
-            "redmine snapshot warning: no issues matched projectIds/inProgressStatusIds; verify filters and API visibility"
+            "redmine snapshot warning: no issues matched projectIds/tracked status IDs; verify filters and API visibility"
         );
-    } else if matched == 0 && workload.diagnostics.issues_outside_team > 0 {
+    } else if in_progress_in_team == 0 && workload.diagnostics.issues_outside_team > 0 {
         println!(
             "redmine snapshot warning: no assignee matches teamMembers.redmineUserId; active assignees follow"
         );
@@ -322,6 +338,20 @@ async fn check(app: &Application, write_test: bool) -> Result<()> {
     Ok(())
 }
 
+fn report_status_ids(configured: &[u64], statuses: &[IssueStatusDto], label: &str) -> Result<()> {
+    let missing: Vec<u64> = configured
+        .iter()
+        .copied()
+        .filter(|configured| !statuses.iter().any(|status| status.id == *configured))
+        .collect();
+    if missing.is_empty() {
+        println!("{label}: ok");
+        Ok(())
+    } else {
+        bail!("configured {label} are not visible: {missing:?}")
+    }
+}
+
 async fn list_redmine_statuses(redmine: RedmineClient) -> Result<()> {
     let statuses = redmine.fetch_issue_statuses().await?;
     println!("{:<6} {:<24} Closing", "ID", "Name");
@@ -331,9 +361,18 @@ async fn list_redmine_statuses(redmine: RedmineClient) -> Result<()> {
     Ok(())
 }
 
-async fn list_active_assignees(redmine: RedmineClient) -> Result<()> {
-    let issues = redmine.fetch_active_issues().await?;
-    print_assignees(&issues);
+/// Lists assignees of in-progress (WIP) issues only; the tracked snapshot is
+/// filtered locally because this command stays a configuration aid for WIP.
+async fn list_active_assignees(
+    redmine: &RedmineClient,
+    in_progress_status_ids: &[u64],
+) -> Result<()> {
+    let issues = redmine.fetch_tracked_issues().await?;
+    let active: Vec<redmine_nextcloud_sync::domain::Issue> = issues
+        .into_iter()
+        .filter(|issue| in_progress_status_ids.contains(&issue.status.id))
+        .collect();
+    print_assignees(&active);
     Ok(())
 }
 
@@ -345,7 +384,7 @@ fn print_assignees(issues: &[redmine_nextcloud_sync::domain::Issue]) {
         }
     }
     if assignees.is_empty() {
-        println!("no active issues with an assignee");
+        println!("no in-progress issues with an assignee");
         return;
     }
     println!("{:<8} Name", "ID");

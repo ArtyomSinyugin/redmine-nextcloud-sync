@@ -74,8 +74,8 @@ impl Client {
         })
     }
 
-    /// Fetches the complete snapshot of issues matching all configured
-    /// projects and working statuses.
+    /// Fetches the complete snapshot of issues matching all configured projects
+    /// and tracked statuses (workload plus display-only).
     ///
     /// Every page of every query must succeed; a single failed page aborts the
     /// whole snapshot so the caller never deletes calendar state on partial data.
@@ -90,7 +90,7 @@ impl Client {
     ///
     /// Only if the internal semaphore is closed, which cannot happen: it lives
     /// for the duration of this call and is never explicitly closed.
-    pub async fn fetch_active_issues(&self) -> Result<Vec<Issue>, Error> {
+    pub async fn fetch_tracked_issues(&self) -> Result<Vec<Issue>, Error> {
         // When `project_ids` is empty the spec allows all visible projects; a
         // single query without `project_id` covers that case.
         let projects: Vec<u64> = if self.inner.config.project_ids.is_empty() {
@@ -103,9 +103,8 @@ impl Client {
             .flat_map(|project_id| {
                 self.inner
                     .config
-                    .in_progress_status_ids
-                    .iter()
-                    .map(move |status_id| (*project_id, *status_id))
+                    .tracked_status_ids()
+                    .map(move |status_id| (*project_id, status_id))
             })
             .collect();
         let concurrency = queries.len().max(1);
@@ -143,7 +142,7 @@ impl Client {
     ///
     /// # Errors
     ///
-    /// Returns the same transport errors as [`Self::fetch_active_issues`].
+    /// Returns the same transport errors as [`Self::fetch_tracked_issues`].
     pub async fn fetch_issue_statuses(&self) -> Result<Vec<super::models::IssueStatusDto>, Error> {
         let url = self.inner.config.base_url.join("issue_statuses.json")?;
         let response: IssueStatusesResponse = self.send_json(&url).await?;
@@ -156,7 +155,7 @@ impl Client {
     ///
     /// # Errors
     ///
-    /// Returns the same transport errors as [`Self::fetch_active_issues`].
+    /// Returns the same transport errors as [`Self::fetch_tracked_issues`].
     pub async fn fetch_issues_page(
         &self,
         project_id: u64,
@@ -457,7 +456,7 @@ mod tests {
             .await;
 
         let issues = client(&server.uri())
-            .fetch_active_issues()
+            .fetch_tracked_issues()
             .await
             .expect("snapshot must succeed");
 
@@ -486,7 +485,7 @@ mod tests {
         let client = client(&format!("{}/redmine", server.uri()));
         assert!(
             client
-                .fetch_active_issues()
+                .fetch_tracked_issues()
                 .await
                 .expect("snapshot")
                 .is_empty()
@@ -526,7 +525,7 @@ mod tests {
         let client = client(&server.uri());
 
         let issues = client
-            .fetch_active_issues()
+            .fetch_tracked_issues()
             .await
             .expect("snapshot must succeed");
         assert_eq!(issues.len(), 2);
@@ -548,7 +547,7 @@ mod tests {
             .await;
 
         let error = client(&server.uri())
-            .fetch_active_issues()
+            .fetch_tracked_issues()
             .await
             .expect_err("empty intermediate page must abort");
         assert!(matches!(error, Error::RedmineIncompleteSnapshot { .. }));
@@ -572,7 +571,7 @@ mod tests {
         let mut config = config(&server.uri());
         config.in_progress_status_ids = vec![3, 5];
         let issues = client_with_config(&config)
-            .fetch_active_issues()
+            .fetch_tracked_issues()
             .await
             .expect("snapshot must succeed");
 
@@ -613,7 +612,7 @@ mod tests {
         let client = Client::new(&cfg, "test-key".to_owned(), Duration::from_secs(5), 2, None)
             .expect("client");
         let issues = client
-            .fetch_active_issues()
+            .fetch_tracked_issues()
             .await
             .expect("snapshot must succeed");
         assert_eq!(issues.len(), 4);
@@ -643,7 +642,7 @@ mod tests {
         let client = client_with_config(&cfg);
 
         let issues = client
-            .fetch_active_issues()
+            .fetch_tracked_issues()
             .await
             .expect("snapshot must succeed");
         assert_eq!(issues.len(), 1);
@@ -673,7 +672,7 @@ mod tests {
         let client = client_with_config(&cfg);
 
         let issues = client
-            .fetch_active_issues()
+            .fetch_tracked_issues()
             .await
             .expect("snapshot must succeed");
         assert!(issues.is_empty());
@@ -691,7 +690,7 @@ mod tests {
                 .await;
 
             let error = client(&server.uri())
-                .fetch_active_issues()
+                .fetch_tracked_issues()
                 .await
                 .expect_err("authentication must fail");
             assert!(matches!(error, Error::RedmineAuthentication));
@@ -709,7 +708,7 @@ mod tests {
             .await;
 
         let error = client(&server.uri())
-            .fetch_active_issues()
+            .fetch_tracked_issues()
             .await
             .expect_err("503 must fail after retries");
         assert!(matches!(
@@ -751,7 +750,7 @@ mod tests {
         let client = client_with_config(&cfg);
 
         let error = client
-            .fetch_active_issues()
+            .fetch_tracked_issues()
             .await
             .expect_err("failed page must abort the snapshot");
         assert!(matches!(
@@ -775,7 +774,7 @@ mod tests {
             .await;
 
         let error = client(&server.uri())
-            .fetch_active_issues()
+            .fetch_tracked_issues()
             .await
             .expect_err("invalid JSON must fail");
         assert!(matches!(error, Error::RedmineProtocol(_)));
@@ -804,7 +803,7 @@ mod tests {
             .await;
 
         let error = client(&server.uri())
-            .fetch_active_issues()
+            .fetch_tracked_issues()
             .await
             .expect_err("malformed date must fail");
         assert!(

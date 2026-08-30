@@ -29,8 +29,10 @@ pub struct Runtime {
     pub team: Vec<TeamMember>,
     pub colors: ColorPalette,
     pub source_id: String,
-    pub redmine_base_url: String,
+    /// Normalized Redmine base URL (trailing slash) for issue links.
+    pub redmine_base_url: url::Url,
     pub in_progress_status_ids: Vec<u64>,
+    pub additional_calendar_status_ids: Vec<u64>,
     pub poll_interval: Duration,
     pub listen_address: String,
     pub timezone: chrono_tz::Tz,
@@ -66,8 +68,9 @@ pub fn build_runtime(config: &Config) -> Result<Runtime, Error> {
         team: config.team_members(),
         colors: config.color_palette(),
         source_id: config.service.source_id.clone(),
-        redmine_base_url: crate::redmine::normalize_base_url(&config.redmine.base_url).to_string(),
+        redmine_base_url: crate::redmine::normalize_base_url(&config.redmine.base_url),
         in_progress_status_ids: config.redmine.in_progress_status_ids.clone(),
+        additional_calendar_status_ids: config.redmine.additional_calendar_status_ids.clone(),
         poll_interval: Duration::from_secs(config.service.poll_interval_seconds),
         listen_address: config.service.listen_address.clone(),
         timezone: config.service.timezone,
@@ -88,7 +91,7 @@ pub async fn sync_cycle(
 
     let issues = runtime
         .redmine
-        .fetch_active_issues()
+        .fetch_tracked_issues()
         .await
         .inspect_err(|error| {
             tracing::warn!(%error, "redmine snapshot failed; calendar state preserved");
@@ -138,10 +141,12 @@ pub async fn sync_cycle(
 
 fn update_gauges(snapshot: &crate::domain::WorkloadSnapshot, team: &[TeamMember]) {
     let metrics = global_metrics();
+    // The `active_*` gauges count in-progress (WIP) issues only; display-only
+    // tracked statuses never affect them.
     let active_in_team = snapshot
         .members
         .iter()
-        .map(|m| m.issue_indices.len())
+        .map(|m| m.in_progress_issue_count)
         .sum::<usize>();
     let overdue_in_team = snapshot
         .members
@@ -180,7 +185,7 @@ fn update_gauges(snapshot: &crate::domain::WorkloadSnapshot, team: &[TeamMember]
         .map(|member| {
             (
                 member.member.redmine_user_id,
-                (member.issue_indices.len(), member.overdue_issue_count),
+                (member.in_progress_issue_count, member.overdue_issue_count),
             )
         })
         .collect();
@@ -306,16 +311,23 @@ pub async fn poll_loop(runtime: Arc<Runtime>, mut cancel: tokio::sync::watch::Re
         let succeeded = match &result {
             Ok(outcome) => {
                 backoff = 0;
-                let active_in_team = outcome
+                let tracked_in_team = outcome
                     .workload
                     .members
                     .iter()
-                    .map(|member| member.issue_indices.len())
+                    .map(|member| member.tracked_issue_indices.len())
+                    .sum::<usize>();
+                let in_progress_in_team = outcome
+                    .workload
+                    .members
+                    .iter()
+                    .map(|member| member.in_progress_issue_count)
                     .sum::<usize>();
                 tracing::info!(
                     run_id = %dtstamp,
                     fetched_issues = outcome.fetched_issues,
-                    active_in_team,
+                    tracked_in_team,
+                    in_progress_in_team,
                     issues_outside_team = outcome.workload.diagnostics.issues_outside_team,
                     issues_unassigned = outcome.workload.diagnostics.issues_unassigned,
                     created = outcome.created,
@@ -324,7 +336,8 @@ pub async fn poll_loop(runtime: Arc<Runtime>, mut cancel: tokio::sync::watch::Re
                     duration_ms = started.elapsed().as_millis(),
                     "sync completed"
                 );
-                if active_in_team == 0 && outcome.workload.diagnostics.issues_outside_team > 0 {
+                if in_progress_in_team == 0 && outcome.workload.diagnostics.issues_outside_team > 0
+                {
                     tracing::warn!(
                         fetched_issues = outcome.fetched_issues,
                         issues_outside_team = outcome.workload.diagnostics.issues_outside_team,

@@ -3,6 +3,7 @@ use icalendar::{Calendar, Component, Event, EventLike, Property};
 use sha2::Digest;
 
 use crate::domain::{Issue, LoadLevel, TeamMember, classify_load};
+use crate::redmine::issue_url;
 
 /// Producer identifier written into `PRODID`.
 const PRODUCER_ID: &str = "-//ALT Team//redmine-nextcloud-sync//RU";
@@ -58,8 +59,8 @@ pub struct EventPayload {
 pub struct RenderContext<'a> {
     /// Configured `source_id` used in UIDs and `X-REDMINE-SOURCE-ID`.
     pub source_id: &'a str,
-    /// Base URL of the Redmine instance for the event `URL` property.
-    pub redmine_base_url: &'a str,
+    /// Normalized Redmine base URL (trailing slash) for issue links.
+    pub redmine_base_url: &'a url::Url,
     /// `DTSTAMP` value; only changes when the logical content changes.
     pub dtstamp: DateTime<Utc>,
     /// `LAST-MODIFIED` value; kept in sync with `dtstamp`.
@@ -176,11 +177,13 @@ impl EventSpec {
 ///
 /// Returns [`CalendarError::IssueDate`] when the all-day range is invalid and
 /// [`CalendarError::IssueWithoutDates`] when the issue has no dates at all.
+#[allow(clippy::too_many_arguments)]
 pub fn build_task_event(
     issue: &Issue,
     member: &TeamMember,
     level: LoadLevel,
-    active_count: usize,
+    in_progress_count: usize,
+    is_in_progress: bool,
     overdue: bool,
     colors: &ColorPalette,
     ctx: RenderContext<'_>,
@@ -195,9 +198,19 @@ pub fn build_task_event(
         redmine_base_url,
         ..
     } = ctx;
+    let issue_url = issue_url(redmine_base_url, issue.id).to_string();
     let uid = format!("rm-{source_id}-issue-{}@{UID_DOMAIN}", issue.id);
-    let summary = task_summary(member, issue, level, active_count, overdue);
-    let description = task_description(issue, member, level, active_count, overdue);
+    let summary = task_summary(
+        member,
+        issue,
+        level,
+        in_progress_count,
+        is_in_progress,
+        overdue,
+        &issue_url,
+    );
+    let description =
+        task_description(issue, member, level, in_progress_count, overdue, &issue_url);
     let color = colors.for_issue(level, overdue).to_owned();
 
     let mut categories: Vec<&str> = vec!["REDMINE", "WORKLOAD", load_category(level)];
@@ -235,11 +248,7 @@ pub fn build_task_event(
         description,
         color,
         categories: categories.join(","),
-        url: Some(format!(
-            "{}/issues/{}",
-            redmine_base_url.trim_end_matches('/'),
-            issue.id
-        )),
+        url: Some(issue_url),
         x_properties,
     })
 }
@@ -251,20 +260,31 @@ pub fn build_task_event(
 /// Returns an error only on date overflow.
 pub fn build_member_summary_event(
     member: &TeamMember,
-    active_issue_ids: &[u64],
+    tracked_issues: &[&Issue],
+    in_progress_count: usize,
     overdue_count: usize,
     today: NaiveDate,
     colors: &ColorPalette,
     ctx: RenderContext<'_>,
 ) -> Result<EventSpec, CalendarError> {
-    let RenderContext { source_id, .. } = ctx;
-    let level = classify_load(active_issue_ids.len());
+    let RenderContext {
+        source_id,
+        redmine_base_url,
+        ..
+    } = ctx;
+    let level = classify_load(in_progress_count);
     let uid = format!(
         "rm-{source_id}-summary-{}@{UID_DOMAIN}",
         member.redmine_user_id
     );
-    let summary = summary_title(member, level, active_issue_ids.len(), overdue_count);
-    let description = summary_description(member, active_issue_ids, overdue_count);
+    let summary = summary_title(member, level, in_progress_count, overdue_count);
+    let description = summary_description(
+        member,
+        tracked_issues,
+        redmine_base_url,
+        in_progress_count,
+        overdue_count,
+    );
 
     Ok(EventSpec {
         uid,
@@ -295,15 +315,26 @@ fn task_summary(
     member: &TeamMember,
     issue: &Issue,
     level: LoadLevel,
-    active_count: usize,
+    in_progress_count: usize,
+    is_in_progress: bool,
     overdue: bool,
+    issue_url: &str,
 ) -> String {
-    let base = format!(
-        "[{}] RM#{} · {}",
-        member.display_name,
-        issue.id,
-        load_label(level, active_count)
-    );
+    let base = if is_in_progress {
+        format!(
+            "[{}] {} · {} · {}",
+            member.display_name,
+            issue.status.name,
+            issue_url,
+            load_label(level, in_progress_count)
+        )
+    } else {
+        // Display-only issues must not look like they count toward the WIP.
+        format!(
+            "[{}] {} · {}",
+            member.display_name, issue.status.name, issue_url
+        )
+    };
     if overdue {
         format!("{OVERDUE_PREFIX}{base}")
     } else {
@@ -315,12 +346,13 @@ fn task_description(
     issue: &Issue,
     member: &TeamMember,
     level: LoadLevel,
-    active_count: usize,
+    in_progress_count: usize,
     overdue: bool,
+    issue_url: &str,
 ) -> String {
     let mut lines = vec![
         "Источник: Redmine".to_owned(),
-        format!("Задача: RM#{}", issue.id),
+        format!("Ссылка на задачу: {issue_url}"),
         format!("Исполнитель: {}", member.display_name),
         format!("Статус: {}", issue.status.name),
     ];
@@ -336,7 +368,7 @@ fn task_description(
         lines.push("Задача просрочена".to_owned());
     }
     lines.push(format!(
-        "WIP сотрудника: {active_count} ({})",
+        "Задач в работе у сотрудника: {in_progress_count} ({})",
         load_level_name(level)
     ));
     lines.push("Управляется автоматически. Не редактировать.".to_owned());
@@ -363,25 +395,41 @@ fn summary_title(
 
 fn summary_description(
     member: &TeamMember,
-    active_issue_ids: &[u64],
+    tracked_issues: &[&Issue],
+    redmine_base_url: &url::Url,
+    in_progress_count: usize,
     overdue_count: usize,
 ) -> String {
     let mut lines = vec![
         format!("Исполнитель: {}", member.display_name),
-        format!("Активных задач: {}", active_issue_ids.len()),
+        format!("Задач в работе: {in_progress_count}"),
+        format!("Всего отображаемых задач: {}", tracked_issues.len()),
     ];
-    if active_issue_ids.is_empty() {
+    if tracked_issues.is_empty() {
         lines.push("Задач нет".to_owned());
     } else {
-        let ids = active_issue_ids
-            .iter()
-            .map(|id| format!("RM#{id}"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        lines.push(format!("Задачи: {ids}"));
+        lines.push("Задачи:".to_owned());
+        // The snapshot is already sorted by issue id, so this list stays
+        // deterministic without an extra sort.
+        for issue in tracked_issues {
+            let link = issue_url(redmine_base_url, issue.id).to_string();
+            match crate::domain::event_date_range(issue) {
+                Ok(None) => lines.push(format!(
+                    "- {} — {link} — даты не указаны",
+                    issue.status.name
+                )),
+                Err(_) => lines.push(format!(
+                    "- {} — {link} — неверный диапазон дат",
+                    issue.status.name
+                )),
+                Ok(Some(_)) => {
+                    lines.push(format!("- {} — {link}", issue.status.name));
+                }
+            }
+        }
     }
     if overdue_count > 0 {
-        lines.push(format!("Просрочено: {overdue_count}"));
+        lines.push(format!("Просрочено задач в работе: {overdue_count}"));
     }
     lines.push("Управляется автоматически. Не редактировать.".to_owned());
     lines.join("\n")
@@ -446,7 +494,10 @@ pub enum CalendarError {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::OnceLock;
+
     use chrono::{TimeZone, Utc};
+    use url::Url;
 
     use super::*;
     use crate::domain::Reference;
@@ -500,10 +551,17 @@ mod tests {
         NaiveDate::from_ymd_opt(2026, 7, day).expect("valid date")
     }
 
+    static TEST_BASE_URL: OnceLock<Url> = OnceLock::new();
+
+    fn test_base_url() -> &'static Url {
+        TEST_BASE_URL
+            .get_or_init(|| Url::parse("https://redmine.example.test/").expect("valid URL"))
+    }
+
     fn ctx(sequence: u32) -> RenderContext<'static> {
         RenderContext {
             source_id: "alt-orchestra",
-            redmine_base_url: "https://redmine.example.test",
+            redmine_base_url: test_base_url(),
             dtstamp: timestamp(),
             last_modified: timestamp(),
             sequence,
@@ -516,6 +574,7 @@ mod tests {
             &member(),
             LoadLevel::High,
             3,
+            true,
             overdue,
             &colors(),
             ctx(0),
@@ -581,10 +640,14 @@ mod tests {
         let payload = task_payload(false);
         let unfolded = unfold(&payload.ics);
         let summary = property_value(&unfolded, "SUMMARY");
-        assert_eq!(summary, "[Иван Иванов] RM#381 · высокая загрузка (3)");
+        assert_eq!(
+            summary,
+            "[Иван Иванов] В работе · https://redmine.example.test/issues/381 · высокая загрузка (3)"
+        );
         let description = property_value(&unfolded, "DESCRIPTION");
         assert!(description.contains("Источник: Redmine"));
-        assert!(description.contains("WIP сотрудника: 3"));
+        assert!(description.contains("Ссылка на задачу: https://redmine.example.test/issues/381"));
+        assert!(description.contains("Задач в работе у сотрудника: 3 (высокая загрузка)"));
     }
 
     /// Reassembles folded lines and unescapes Text values for assertions.
@@ -641,7 +704,7 @@ mod tests {
         let unfolded = unfold(ics);
         assert_eq!(
             property_value(&unfolded, "SUMMARY"),
-            "⚠ ПРОСРОЧЕНО · [Иван Иванов] RM#381 · высокая загрузка (3)"
+            "⚠ ПРОСРОЧЕНО · [Иван Иванов] В работе · https://redmine.example.test/issues/381 · высокая загрузка (3)"
         );
         assert!(ics.contains("COLOR:#000000"));
         assert_eq!(
@@ -679,8 +742,17 @@ mod tests {
             }),
             ..issue(381, Some(date(13)), Some(date(24)))
         };
-        let spec = build_task_event(&issue, &member, LoadLevel::Low, 1, false, &colors(), ctx(0))
-            .expect("task event must build");
+        let spec = build_task_event(
+            &issue,
+            &member,
+            LoadLevel::Low,
+            1,
+            true,
+            false,
+            &colors(),
+            ctx(0),
+        )
+        .expect("task event must build");
         let payload = spec.render(timestamp(), 0).expect("render");
 
         let ics = &payload.ics;
@@ -693,7 +765,13 @@ mod tests {
         let long_name = "Очень ".repeat(30);
         let mut member = member();
         member.display_name = long_name.clone();
-        let spec = build_member_summary_event(&member, &[1, 2, 3], 0, date(25), &colors(), ctx(0))
+        let issues = [
+            issue(1, Some(date(13)), Some(date(24))),
+            issue(2, Some(date(13)), Some(date(24))),
+            issue(3, Some(date(13)), Some(date(24))),
+        ];
+        let refs: Vec<&Issue> = issues.iter().collect();
+        let spec = build_member_summary_event(&member, &refs, 0, 0, date(25), &colors(), ctx(0))
             .expect("summary must build");
         let payload = spec.render(timestamp(), 0).expect("render");
 
@@ -717,7 +795,7 @@ mod tests {
 
     #[test]
     fn builds_member_summary_with_zero_issues() {
-        let spec = build_member_summary_event(&member(), &[], 0, date(25), &colors(), ctx(0))
+        let spec = build_member_summary_event(&member(), &[], 0, 0, date(25), &colors(), ctx(0))
             .expect("summary must build");
         let payload = spec.render(timestamp(), 0).expect("render");
 
@@ -739,9 +817,14 @@ mod tests {
 
     #[test]
     fn summary_lists_issue_ids_and_overdue_count() {
-        let spec =
-            build_member_summary_event(&member(), &[101, 102, 103], 1, date(25), &colors(), ctx(0))
-                .expect("summary must build");
+        let issues = [
+            issue(101, Some(date(13)), Some(date(24))),
+            issue(102, Some(date(13)), Some(date(24))),
+            issue(103, Some(date(13)), Some(date(24))),
+        ];
+        let refs: Vec<&Issue> = issues.iter().collect();
+        let spec = build_member_summary_event(&member(), &refs, 3, 1, date(25), &colors(), ctx(0))
+            .expect("summary must build");
         let payload = spec.render(timestamp(), 0).expect("render");
 
         let unfolded = unfold(&payload.ics);
@@ -750,8 +833,12 @@ mod tests {
             "Иван Иванов — высокая загрузка (3), просрочено: 1"
         );
         let description = property_value(&unfolded, "DESCRIPTION");
-        assert!(description.contains("RM#101, RM#102, RM#103"));
-        assert!(description.contains("Просрочено: 1"));
+        assert!(description.contains("Задач в работе: 3"));
+        assert!(description.contains("Всего отображаемых задач: 3"));
+        assert!(description.contains("- В работе — https://redmine.example.test/issues/101"));
+        assert!(description.contains("- В работе — https://redmine.example.test/issues/102"));
+        assert!(description.contains("- В работе — https://redmine.example.test/issues/103"));
+        assert!(description.contains("Просрочено задач в работе: 1"));
     }
 
     #[test]
@@ -761,6 +848,7 @@ mod tests {
             &member(),
             LoadLevel::Free,
             0,
+            true,
             false,
             &colors(),
             ctx(0),
@@ -775,6 +863,7 @@ mod tests {
             &member(),
             LoadLevel::High,
             3,
+            true,
             false,
             &colors(),
             ctx(0),
@@ -789,6 +878,7 @@ mod tests {
             &member(),
             LoadLevel::Low,
             1,
+            true,
             false,
             &colors(),
             ctx(0),
@@ -807,6 +897,7 @@ mod tests {
             &member(),
             LoadLevel::Low,
             1,
+            true,
             false,
             &colors(),
             ctx(0),
@@ -827,7 +918,7 @@ mod tests {
         let payload = task_payload(false);
         assert!(!payload.ics.contains("secret"));
         let description = property_value(&unfold(&payload.ics), "DESCRIPTION");
-        assert!(description.contains("RM#381"));
+        assert!(description.contains("https://redmine.example.test/issues/381"));
         assert!(description.contains("Иван Иванов"));
     }
 

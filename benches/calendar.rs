@@ -2,6 +2,9 @@
 
 use chrono::{NaiveDate, TimeZone, Utc};
 use divan::black_box;
+use std::sync::OnceLock;
+use url::Url;
+
 use redmine_nextcloud_sync::{
     calendar::{ColorPalette, RenderContext, build_task_event},
     domain::{Issue, LoadLevel, Reference, TeamMember},
@@ -49,6 +52,8 @@ fn colors() -> ColorPalette {
     }
 }
 
+static BASE_URL: OnceLock<Url> = OnceLock::new();
+
 struct Fixture {
     issue: Issue,
     member: TeamMember,
@@ -69,7 +74,8 @@ fn fixture() -> Fixture {
         dtstamp,
         ctx: RenderContext {
             source_id: "alt-orchestra",
-            redmine_base_url: "https://redmine.example.test",
+            redmine_base_url: BASE_URL
+                .get_or_init(|| Url::parse("https://redmine.example.test/").expect("valid URL")),
             dtstamp,
             last_modified: dtstamp,
             sequence: 0,
@@ -88,6 +94,7 @@ fn build_task_spec(bencher: divan::Bencher) {
                 LoadLevel::High,
                 3,
                 true,
+                false,
                 &f.colors,
                 f.ctx,
             )
@@ -105,6 +112,7 @@ fn spec_fingerprint(bencher: divan::Bencher) {
         LoadLevel::High,
         3,
         true,
+        false,
         &f.colors,
         f.ctx,
     )
@@ -121,6 +129,7 @@ fn render_task_event(bencher: divan::Bencher) {
         LoadLevel::High,
         3,
         true,
+        false,
         &f.colors,
         f.ctx,
     )

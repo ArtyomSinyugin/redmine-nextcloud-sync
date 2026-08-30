@@ -273,10 +273,13 @@ mod tests {
         }
     }
 
+    static TEST_BASE_URL: std::sync::OnceLock<url::Url> = std::sync::OnceLock::new();
+
     fn desired_for(issue_id: u64) -> Vec<DesiredEvent> {
         let input = PlanInput {
             source_id: SOURCE,
-            redmine_base_url: "https://r.test",
+            redmine_base_url: TEST_BASE_URL
+                .get_or_init(|| url::Url::parse("https://r.test/").expect("valid URL")),
             issues: &[issue(issue_id, 24)],
             team: &[member(17)],
             in_progress_status_ids: &[3],
@@ -287,7 +290,12 @@ mod tests {
                 .single()
                 .expect("ts"),
         };
-        let snapshot = crate::domain::calculate_workload(input.issues, input.team, input.today);
+        let snapshot = crate::domain::calculate_workload(
+            input.issues,
+            input.team,
+            input.in_progress_status_ids,
+            input.today,
+        );
         plan_desired_events(&input, &snapshot).expect("valid plan")
     }
 

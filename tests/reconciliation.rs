@@ -30,7 +30,9 @@ fn issue(id: u64, assignee: u64, due_day: u32) -> Issue {
 fn params(issues: Vec<Issue>) -> OwnedRunParams {
     OwnedRunParams {
         source_id: SOURCE.to_owned(),
-        redmine_base_url: "https://redmine.example.test".to_owned(),
+        redmine_base_url: redmine_nextcloud_sync::redmine::normalize_base_url(
+            &"https://redmine.example.test".parse().expect("valid URL"),
+        ),
         issues,
         team: team(),
         in_progress_status_ids: vec![3],
