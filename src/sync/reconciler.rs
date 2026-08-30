@@ -421,9 +421,9 @@ mod tests {
         assert!(
             plan.updates
                 .iter()
-                .any(|u| u.event.desired.object_id() == 381)
+                .any(|u| u.event.desired.object_id() == "381")
         );
-        assert!(!plan.creates.iter().any(|c| c.desired.object_id() == 381));
+        assert!(!plan.creates.iter().any(|c| c.desired.object_id() == "381"));
     }
 
     #[test]
@@ -551,6 +551,6 @@ mod tests {
         let plan = reconcile(SOURCE, desired, &[garbage], &[], test_dtstamp()).expect("plan");
         assert!(plan.deletes.is_empty());
         assert!(plan.updates.is_empty());
-        assert!(plan.creates.iter().any(|c| c.desired.object_id() == 381));
+        assert!(plan.creates.iter().any(|c| c.desired.object_id() == "381"));
     }
 }

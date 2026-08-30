@@ -5,24 +5,30 @@
 //! another source id, a missing extension — is *not* a managed object and must
 //! never be converted into an issue/member id (review §2.4).
 
+use chrono::NaiveDate;
+
 use crate::error::Error;
 
-/// The two kinds of objects the service manages.
+/// The kinds of objects the service manages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ManagedKind {
-    /// A task event (`rm-{source_id}-issue-{id}.ics`).
+    /// A legacy task event (`rm-{source_id}-issue-{id}.ics`).
     Task,
-    /// A daily member summary (`rm-{source_id}-summary-{id}.ics`).
+    /// A legacy moving member summary (`rm-{source_id}-summary-{id}.ics`).
     MemberSummary,
+    /// A daily per-member row (`rm-{source_id}-member-day-{id}-{YYYYMMDD}.ics`).
+    MemberDay,
 }
 
 impl ManagedKind {
-    /// The stable string form of the kind (`task` or `member_summary`).
+    /// The stable string form of the kind (`task`, `member_summary` or
+    /// `member_day`).
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
             ManagedKind::Task => "task",
             ManagedKind::MemberSummary => "member_summary",
+            ManagedKind::MemberDay => "member_day",
         }
     }
 }
@@ -51,26 +57,23 @@ impl ManagedResourceName {
             Error::CalDavConflict(format!("managed name {raw} must end with .ics"))
         })?;
 
-        let (kind, id_part) = if let Some(id) = file.strip_prefix("issue-") {
-            (ManagedKind::Task, id)
-        } else if let Some(id) = file.strip_prefix("summary-") {
-            (ManagedKind::MemberSummary, id)
-        } else {
-            return Err(Error::CalDavConflict(format!(
-                "managed name {raw} has no known kind"
-            )));
-        };
-
-        if id_part.is_empty() || !id_part.bytes().all(|byte| byte.is_ascii_digit()) {
-            return Err(Error::CalDavConflict(format!(
-                "managed name {raw} has an invalid object id"
-            )));
-        }
+        let (kind, object_id): (ManagedKind, Result<String, Error>) =
+            if let Some(id) = file.strip_prefix("issue-") {
+                (ManagedKind::Task, decimal_id(raw, id))
+            } else if let Some(id) = file.strip_prefix("summary-") {
+                (ManagedKind::MemberSummary, decimal_id(raw, id))
+            } else if let Some(rest) = file.strip_prefix("member-day-") {
+                (ManagedKind::MemberDay, parse_member_day_id(raw, rest))
+            } else {
+                return Err(Error::CalDavConflict(format!(
+                    "managed name {raw} has no known kind"
+                )));
+            };
 
         Ok(Self {
             source_id: source_id.to_owned(),
             kind,
-            object_id: id_part.to_owned(),
+            object_id: object_id?,
         })
     }
 
@@ -80,6 +83,7 @@ impl ManagedResourceName {
         let kind = match kind {
             ManagedKind::Task => "issue",
             ManagedKind::MemberSummary => "summary",
+            ManagedKind::MemberDay => "member-day",
         };
         format!("rm-{source_id}-{kind}-{object_id}.ics")
     }
@@ -110,12 +114,47 @@ impl ManagedResourceName {
         let kind = match self.kind {
             ManagedKind::Task => "issue",
             ManagedKind::MemberSummary => "summary",
+            ManagedKind::MemberDay => "member-day",
         };
-        format!(
-            "rm-{}-{kind}-{}@redmine-nextcloud-sync",
-            self.source_id, self.object_id
-        )
+        // Member-day ids are stored as `{user_id}:{YYYYMMDD}`; the wire form
+        // uses a dash. Legacy kinds store plain decimal ids.
+        let id = self.object_id.replace(':', "-");
+        format!("rm-{}-{kind}-{id}@redmine-nextcloud-sync", self.source_id)
     }
+}
+
+/// A legacy object id: a non-empty decimal integer with no trailing garbage.
+fn decimal_id(raw: &str, id_part: &str) -> Result<String, Error> {
+    if id_part.is_empty() || !id_part.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(Error::CalDavConflict(format!(
+            "managed name {raw} has an invalid object id"
+        )));
+    }
+    Ok(id_part.to_owned())
+}
+
+/// Parses `member-day-{user_id}-{YYYYMMDD}`: numeric user id plus exactly eight
+/// digits forming an existing calendar date, with no trailing garbage.
+fn parse_member_day_id(raw: &str, rest: &str) -> Result<String, Error> {
+    let (id_part, date_part) = rest
+        .rsplit_once('-')
+        .ok_or_else(|| Error::CalDavConflict(format!("member-day name {raw} is missing a date")))?;
+    if id_part.is_empty()
+        || !id_part.bytes().all(|byte| byte.is_ascii_digit())
+        || date_part.len() != 8
+        || !date_part.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return Err(Error::CalDavConflict(format!(
+            "member-day name {rest} has an invalid id or date"
+        )));
+    }
+    let year: i32 = date_part[..4].parse().expect("8 digits parse as i32");
+    let month: u32 = date_part[4..6].parse().expect("two digits parse as u32");
+    let day: u32 = date_part[6..8].parse().expect("two digits parse as u32");
+    NaiveDate::from_ymd_opt(year, month, day).ok_or_else(|| {
+        Error::CalDavConflict(format!("member-day name {raw} has no real calendar date"))
+    })?;
+    Ok(format!("{id_part}:{date_part}"))
 }
 
 #[cfg(test)]
@@ -169,6 +208,43 @@ mod tests {
         assert_eq!(name, "rm-alt-orchestra-issue-381.ics");
         let parsed = ManagedResourceName::parse(SOURCE, &name).expect("round trip");
         assert_eq!(parsed.file_name(), name);
+    }
+
+    #[test]
+    fn parses_member_day_names() {
+        let name =
+            ManagedResourceName::parse(SOURCE, "rm-alt-orchestra-member-day-17-20260830.ics")
+                .expect("valid member-day name");
+        assert_eq!(name.kind(), ManagedKind::MemberDay);
+        assert_eq!(name.object_id(), "17:20260830");
+        assert_eq!(
+            name.uid(),
+            "rm-alt-orchestra-member-day-17-20260830@redmine-nextcloud-sync"
+        );
+
+        let rendered = ManagedResourceName::render(SOURCE, ManagedKind::MemberDay, "17:20260830");
+        assert_eq!(rendered, "rm-alt-orchestra-member-day-17-20260830.ics");
+    }
+
+    #[test]
+    fn rejects_invalid_member_day_names() {
+        for name in [
+            // invalid calendar date (month 13)
+            "rm-alt-orchestra-member-day-17-20261340.ics",
+            // trailing garbage after the date
+            "rm-alt-orchestra-member-day-17-20260830-copy.ics",
+            // non-numeric user id
+            "rm-alt-orchestra-member-day-x-20260830.ics",
+            // missing date digits
+            "rm-alt-orchestra-member-day-17-.ics",
+            // too few date digits
+            "rm-alt-orchestra-member-day-17-2026083.ics",
+        ] {
+            assert!(
+                ManagedResourceName::parse(SOURCE, name).is_err(),
+                "{name} must be rejected"
+            );
+        }
     }
 
     #[test]

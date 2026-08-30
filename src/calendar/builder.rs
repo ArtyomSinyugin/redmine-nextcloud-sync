@@ -80,8 +80,9 @@ pub struct EventSpec {
     /// The DAV resource file name for the object.
     pub name: String,
     pub kind: crate::sync::ManagedKind,
-    /// Redmine issue id or team member id.
-    pub object_id: u64,
+    /// Stable object identity in storage form: `"381"` (task), `"17"`
+    /// (member summary) or `"17:20260830"` (member day).
+    pub object_id: String,
     /// All-day start (inclusive).
     pub start: NaiveDate,
     /// All-day end (exclusive).
@@ -110,7 +111,7 @@ impl EventSpec {
             self.uid.as_str(),
             self.name.as_str(),
             self.kind.as_str(),
-            &self.object_id.to_string(),
+            self.object_id.as_str(),
             &self.start.format("%Y%m%d").to_string(),
             &self.end_exclusive.format("%Y%m%d").to_string(),
             &self.summary,
@@ -241,7 +242,7 @@ pub fn build_task_event(
             &issue.id.to_string(),
         ),
         kind: crate::sync::ManagedKind::Task,
-        object_id: issue.id,
+        object_id: issue.id.to_string(),
         start: range.start,
         end_exclusive: range.end_exclusive,
         summary,
@@ -294,7 +295,7 @@ pub fn build_member_summary_event(
             &member.redmine_user_id.to_string(),
         ),
         kind: crate::sync::ManagedKind::MemberSummary,
-        object_id: member.redmine_user_id,
+        object_id: member.redmine_user_id.to_string(),
         start: today,
         end_exclusive: crate::domain::event_date_range_exclusive_end(today)?,
         summary,

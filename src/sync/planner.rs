@@ -49,9 +49,11 @@ impl DesiredEvent {
         self.spec.kind
     }
 
+    /// The stable object identity in storage form (`"381"`, `"17"` or
+    /// `"17:20260830"`).
     #[must_use]
-    pub fn object_id(&self) -> u64 {
-        self.spec.object_id
+    pub fn object_id(&self) -> &str {
+        &self.spec.object_id
     }
 }
 
@@ -333,12 +335,12 @@ mod tests {
         );
 
         let in_progress = task_of(&plan);
-        assert_eq!(in_progress.object_id(), 101);
+        assert_eq!(in_progress.object_id(), "101");
         assert!(in_progress.spec.summary.contains("Status 3"));
         assert!(in_progress.spec.summary.contains("низкая загрузка (1)"));
         let display_only = plan
             .iter()
-            .find(|e| e.object_id() == 102)
+            .find(|e| e.object_id() == "102")
             .expect("display-only task");
         assert!(display_only.spec.summary.contains("Status 1"));
         assert!(
@@ -389,7 +391,7 @@ mod tests {
         assert_eq!(plan.len(), 2);
         assert!(
             plan.iter()
-                .any(|e| e.kind() == crate::sync::ManagedKind::Task && e.object_id() == 381)
+                .any(|e| e.kind() == crate::sync::ManagedKind::Task && e.object_id() == "381")
         );
         assert!(
             plan.iter()
