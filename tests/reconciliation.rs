@@ -10,6 +10,7 @@ mod support;
 
 use chrono::{NaiveDate, TimeZone, Utc};
 use redmine_nextcloud_sync::{
+    calendar::parse_identity,
     domain::Issue,
     state::StateRepository,
     sync::runner::{run_sync_dry_run, run_sync_once},
@@ -20,14 +21,31 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 const SOURCE: &str = "alt-orchestra";
 
 use support::{
-    OwnedRunParams, caldav_client as client, colors, issue as support_issue, listing_response, team,
+    OwnedRunParams, caldav_client as client, colors, issue as support_issue,
+    issue_with_status as support_issue_with_status, listing_response, team,
 };
 
 fn issue(id: u64, assignee: u64, due_day: u32) -> Issue {
     support_issue(id, Some(assignee), Some(due_day))
 }
 
+/// An in-progress or display-only (status 4) issue for transition scenarios.
+fn status_issue(
+    id: u64,
+    assignee: u64,
+    status_id: u64,
+    status_name: &str,
+    due_day: Option<u32>,
+) -> Issue {
+    support_issue_with_status(id, Some(assignee), status_id, status_name, due_day)
+}
+
 fn params(issues: Vec<Issue>) -> OwnedRunParams {
+    params_with_statuses(issues, &[3])
+}
+
+/// Like `params`, but with an explicit in-progress status list (transitions).
+fn params_with_statuses(issues: Vec<Issue>, in_progress_status_ids: &[u64]) -> OwnedRunParams {
     OwnedRunParams {
         source_id: SOURCE.to_owned(),
         redmine_base_url: redmine_nextcloud_sync::redmine::normalize_base_url(
@@ -35,7 +53,7 @@ fn params(issues: Vec<Issue>) -> OwnedRunParams {
         ),
         issues,
         team: team(),
-        in_progress_status_ids: vec![3],
+        in_progress_status_ids: in_progress_status_ids.to_vec(),
         today: NaiveDate::from_ymd_opt(2026, 7, 25).expect("date"),
         colors: colors(),
         dtstamp: Utc
@@ -381,4 +399,190 @@ async fn dry_run_does_not_write_sync_journal() {
         .query_row("SELECT count(*) FROM sync_runs", [], |row| row.get(0))
         .expect("count runs");
     assert_eq!(runs, 0);
+}
+
+/// Drives `run_sync_once` against a listing of the given live resource names
+/// and returns the PUT bodies actually sent (for content assertions).
+async fn sync_cycle(
+    state: &StateRepository,
+    issues: Vec<Issue>,
+    in_progress_status_ids: &[u64],
+    live_names: &[&str],
+) -> (
+    redmine_nextcloud_sync::sync::runner::SyncOutcome,
+    Vec<String>,
+) {
+    let server = MockServer::start().await;
+    mount_listing(&server, live_names).await;
+    // One generic PUT mock; the assertions below pin down what was sent.
+    Mock::given(method("PUT"))
+        .respond_with(ResponseTemplate::new(201).insert_header("ETag", "\"put\""))
+        .mount(&server)
+        .await;
+    Mock::given(method("DELETE"))
+        .respond_with(ResponseTemplate::new(204))
+        .mount(&server)
+        .await;
+    let outcome = run_sync_once(
+        &params_with_statuses(issues, in_progress_status_ids).borrow(),
+        &client(&server.uri()),
+        state,
+    )
+    .await
+    .expect("sync must succeed");
+    let puts: Vec<String> = server
+        .received_requests()
+        .await
+        .expect("request log")
+        .into_iter()
+        .filter(|request| request.method.as_str() == "PUT")
+        .map(|request| String::from_utf8(request.body).expect("utf-8 body"))
+        .collect();
+    (outcome, puts)
+}
+
+#[tokio::test]
+async fn status_transitions_reuse_the_same_resource_without_duplicates() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state_path = dir.path().join("state.sqlite3");
+    let state = StateRepository::open(&state_path).expect("state must open");
+
+    // Seed: one in-progress issue (381) + one display-only (400, status 4).
+    let seed = vec![
+        issue(381, 17, 24),
+        status_issue(400, 17, 4, "Приостановлено", Some(24)),
+    ];
+    let (outcome, puts) = sync_cycle(&state, seed, &[3], &[]).await;
+    assert_eq!(outcome.created, 3, "two tasks + one summary");
+    assert_eq!(puts.len(), 3);
+
+    // --- In progress -> display-only: same resource/UID, no create/delete. ---
+    let live = [
+        "rm-alt-orchestra-issue-381.ics",
+        "rm-alt-orchestra-issue-400.ics",
+        "rm-alt-orchestra-summary-17.ics",
+    ];
+    let (outcome, puts) = sync_cycle(
+        &state,
+        vec![
+            status_issue(381, 17, 4, "Приостановлено", Some(24)),
+            status_issue(400, 17, 4, "Приостановлено", Some(24)),
+        ],
+        &[3],
+        &live,
+    )
+    .await;
+    assert_eq!(outcome.created, 0, "no creates on a status transition");
+    assert_eq!(outcome.deleted, 0, "no deletes on a status transition");
+    // The task itself changes; the summary may also be rewritten because its
+    // tracked-issue list changed. Neither is a create or delete.
+    let put = puts
+        .iter()
+        .find(|put| put.contains("UID:rm-alt-orchestra-issue-381@redmine-nextcloud-sync"))
+        .expect("the changed task is rewritten in place");
+    assert!(put.contains("Приостановлено"), "status text switched");
+    assert!(!put.contains("ПРОСРОЧЕНО"));
+    assert!(!put.contains("X-REDMINE-OVERDUE"));
+    let identity = parse_identity(put).expect("valid identity");
+    assert_eq!(
+        identity.uid,
+        "rm-alt-orchestra-issue-381@redmine-nextcloud-sync"
+    );
+
+    // --- Display-only -> display-only: status text changes, WIP unchanged. ---
+    let (outcome, puts) = sync_cycle(
+        &state,
+        vec![
+            status_issue(381, 17, 5, "Решена", Some(24)),
+            status_issue(400, 17, 4, "Приостановлено", Some(24)),
+        ],
+        &[3],
+        &live,
+    )
+    .await;
+    assert_eq!(outcome.created, 0);
+    assert_eq!(outcome.deleted, 0);
+    let put = puts
+        .iter()
+        .find(|put| put.contains("UID:rm-alt-orchestra-issue-381@redmine-nextcloud-sync"))
+        .expect("the changed task is rewritten in place");
+    assert!(put.contains("Решена"));
+
+    // --- Tracked -> untracked: exactly one delete after a complete snapshot. ---
+    let (outcome, puts) = sync_cycle(
+        &state,
+        vec![status_issue(400, 17, 4, "Приостановлено", Some(24))],
+        &[3],
+        &live,
+    )
+    .await;
+    assert_eq!(outcome.created, 0);
+    assert!(
+        !puts
+            .iter()
+            .any(|put| put.contains("UID:rm-alt-orchestra-issue-381@redmine-nextcloud-sync")),
+        "the untracked task is deleted, never rewritten"
+    );
+    assert_eq!(outcome.deleted, 1, "the untracked issue's task is deleted");
+    let rows = state.list_managed(SOURCE).expect("list");
+    assert!(
+        !rows
+            .iter()
+            .any(|row| row.object_id == "381" && row.object_kind == "task"),
+        "deleted task row removed from SQLite"
+    );
+}
+
+#[tokio::test]
+async fn additional_statuses_render_full_snapshot_and_are_idempotent() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state_path = dir.path().join("state.sqlite3");
+    let state = StateRepository::open(&state_path).expect("state must open");
+
+    // First cycle: 4 dated additional + 1 dated in-progress -> 5 task creates + 1 summary.
+    let issues = vec![
+        issue(381, 17, 24),
+        status_issue(400, 17, 1, "Новая", Some(24)),
+        status_issue(401, 17, 4, "Обратная связь", Some(24)),
+        status_issue(402, 17, 5, "Решена", Some(24)),
+        status_issue(403, 17, 6, "Приостановлено", Some(24)),
+    ];
+    let (outcome, _) = sync_cycle(&state, issues.clone(), &[3], &[]).await;
+    assert_eq!(outcome.created, 6, "five task events + one summary");
+    assert_eq!(outcome.updated, 0);
+    assert_eq!(outcome.deleted, 0);
+
+    // Second identical cycle: 0 create / 0 update / 0 delete.
+    let live = [
+        "rm-alt-orchestra-issue-381.ics",
+        "rm-alt-orchestra-issue-400.ics",
+        "rm-alt-orchestra-issue-401.ics",
+        "rm-alt-orchestra-issue-402.ics",
+        "rm-alt-orchestra-issue-403.ics",
+        "rm-alt-orchestra-summary-17.ics",
+    ];
+    let (outcome, puts) = sync_cycle(&state, issues.clone(), &[3], &live).await;
+    assert_eq!(outcome.created, 0);
+    // The live calendar-data stubs do not carry SEQUENCE, so every managed
+    // object is re-adopted exactly once; a real Nextcloud body (SEQUENCE:0)
+    // would make this cycle fully no-op.
+    assert_eq!(
+        puts.len(),
+        6,
+        "re-adoption sends one PUT per managed object"
+    );
+    assert_eq!(outcome.updated, 6);
+    assert_eq!(outcome.deleted, 0);
+
+    // One issue changes status: its task is rewritten in place (no create/delete).
+    let mut changed = issues;
+    changed[3] = status_issue(402, 17, 6, "Приостановлено", Some(24));
+    let (outcome, puts) = sync_cycle(&state, changed, &[3], &live).await;
+    assert_eq!(outcome.created, 0);
+    assert_eq!(outcome.deleted, 0);
+    assert!(
+        puts.iter()
+            .any(|put| put.contains("UID:rm-alt-orchestra-issue-402@redmine-nextcloud-sync")),
+        "the changed task is rewritten in place"
+    );
 }

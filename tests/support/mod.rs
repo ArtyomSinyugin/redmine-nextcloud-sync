@@ -125,10 +125,21 @@ pub fn reference(id: u64, name: &str) -> Reference {
 
 /// An issue with a single due date in July 2026.
 pub fn issue(id: u64, assignee: Option<u64>, due_day: Option<u32>) -> Issue {
+    issue_with_status(id, assignee, 3, "В работе", due_day)
+}
+
+/// An issue with an explicit status and a single due date in July 2026.
+pub fn issue_with_status(
+    id: u64,
+    assignee: Option<u64>,
+    status_id: u64,
+    status_name: &str,
+    due_day: Option<u32>,
+) -> Issue {
     Issue {
         id,
         project: reference(12, "P"),
-        status: reference(3, "В работе"),
+        status: reference(status_id, status_name),
         assigned_to: assignee.map(|id| reference(id, "A")),
         start_date: None,
         due_date: due_day.and_then(|day| NaiveDate::from_ymd_opt(2026, 7, day)),
