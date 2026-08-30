@@ -255,6 +255,11 @@ mod tests {
         }
     }
 
+    /// Builds an in-progress (status 3) issue; `due` is relative to the test month.
+    fn issue(id: u64, assignee: Option<u64>, due: Option<NaiveDate>) -> Issue {
+        issue_with_status(id, assignee, 3, due)
+    }
+
     fn issue_with_status(
         id: u64,
         assignee: Option<u64>,
@@ -288,20 +293,25 @@ mod tests {
         }
     }
 
+    /// The base URL is parsed once per test binary; it is valid by construction.
     static TEST_BASE_URL: std::sync::OnceLock<url::Url> = std::sync::OnceLock::new();
+
+    /// The color palette is reused across all planner tests (identical values).
     static PALETTE: std::sync::OnceLock<ColorPalette> = std::sync::OnceLock::new();
 
-    fn plan_input<'a>(issues: &'a [Issue], team: &'a [TeamMember]) -> PlanInput<'a> {
-        let base_url = TEST_BASE_URL.get_or_init(|| {
-            crate::redmine::normalize_base_url(
-                &"https://redmine.example.test".parse().expect("valid URL"),
-            )
-        });
-        PlanInput {
+    /// Builds the desired events for the one-member team with the given issues.
+    /// Builds the desired events for the one-member planner tests.
+    fn plan(issues: &[Issue]) -> Vec<DesiredEvent> {
+        let team = [member(17)];
+        let input = PlanInput {
             source_id: "alt-orchestra",
-            redmine_base_url: base_url,
+            redmine_base_url: TEST_BASE_URL.get_or_init(|| {
+                crate::redmine::normalize_base_url(
+                    &"https://redmine.example.test".parse().expect("valid URL"),
+                )
+            }),
             issues,
-            team,
+            team: &team,
             in_progress_status_ids: &[3],
             additional_calendar_status_ids: &[1],
             today: date(25),
@@ -312,12 +322,7 @@ mod tests {
                 .with_ymd_and_hms(2026, 7, 13, 9, 0, 0)
                 .single()
                 .expect("ts"),
-        }
-    }
-
-    fn plan(issues: &[Issue]) -> Vec<DesiredEvent> {
-        let team = [member(17)];
-        let input = plan_input(issues, &team);
+        };
         let window = projection_window(input.today, input.calendar_days_ahead).expect("window");
         let projection = build_member_day_projection(
             issues,
@@ -345,7 +350,7 @@ mod tests {
     fn in_progress_and_additional_issues_appear_in_the_same_member_day() {
         // Both issues apply to the whole window (due after the last day).
         let issues = vec![
-            issue_with_status(101, Some(17), 3, Some(date(31))),
+            issue(101, Some(17), Some(date(31))),
             issue_with_status(102, Some(17), 1, Some(date(31))),
         ];
         let plan = plan(&issues);
@@ -360,7 +365,7 @@ mod tests {
 
     #[test]
     fn issue_url_uses_the_configured_base() {
-        let issues = vec![issue_with_status(4352, Some(17), 3, None)];
+        let issues = vec![issue(4352, Some(17), None)];
         let plan = plan(&issues);
         assert!(
             plan[0]
@@ -372,7 +377,7 @@ mod tests {
 
     #[test]
     fn undated_issue_stays_in_the_member_day_description() {
-        let issues = vec![issue_with_status(4370, Some(17), 1, None)];
+        let issues = vec![issue_with_status(4370, Some(17), 1, None)]; // display-only status
         let plan = plan(&issues);
         assert_eq!(plan.len(), 5);
         assert!(
@@ -385,7 +390,7 @@ mod tests {
 
     #[test]
     fn fingerprints_are_stable_for_identical_plans() {
-        let issues = vec![issue_with_status(381, Some(17), 3, Some(date(24)))];
+        let issues = vec![issue(381, Some(17), Some(date(24)))];
         let a = plan(&issues);
         let b = plan(&issues);
         assert_eq!(a[0].payload_hash, b[0].payload_hash);
@@ -393,8 +398,8 @@ mod tests {
 
     #[test]
     fn fingerprint_changes_when_the_due_date_moves() {
-        let before = vec![issue_with_status(381, Some(17), 3, Some(date(24)))];
-        let after = vec![issue_with_status(381, Some(17), 3, Some(date(30)))];
+        let before = vec![issue(381, Some(17), Some(date(24)))];
+        let after = vec![issue(381, Some(17), Some(date(30)))];
         let a = plan(&before);
         let b = plan(&after);
         assert_ne!(a[0].payload_hash, b[0].payload_hash);
@@ -402,7 +407,7 @@ mod tests {
 
     #[test]
     fn desired_events_are_unrendered_until_reconcile() {
-        let issues = vec![issue_with_status(381, Some(17), 3, Some(date(24)))];
+        let issues = vec![issue(381, Some(17), Some(date(24)))];
         assert_eq!(plan(&issues).len(), 5);
     }
 }

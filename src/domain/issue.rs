@@ -29,16 +29,6 @@ pub enum IssueDateError {
     EndDateOverflow { date: NaiveDate },
 }
 
-/// Returns the exclusive end date (`date + 1 day`) for an all-day event.
-///
-/// # Errors
-///
-/// Returns [`IssueDateError::EndDateOverflow`] when the next day cannot be
-/// represented.
-pub fn event_date_range_exclusive_end(date: NaiveDate) -> Result<NaiveDate, IssueDateError> {
-    next_day(date)
-}
-
 #[must_use]
 pub fn is_overdue(issue: &Issue, today: NaiveDate, in_progress_status_ids: &[u64]) -> bool {
     in_progress_status_ids.contains(&issue.status.id)

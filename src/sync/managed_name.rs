@@ -31,17 +31,6 @@ impl ManagedKind {
             ManagedKind::MemberDay => "member_day",
         }
     }
-
-    /// The kind for its stable string form, if any.
-    #[must_use]
-    pub fn parse_kind(value: &str) -> Option<Self> {
-        match value {
-            "task" => Some(ManagedKind::Task),
-            "member_summary" => Some(ManagedKind::MemberSummary),
-            "member_day" => Some(ManagedKind::MemberDay),
-            _ => None,
-        }
-    }
 }
 
 /// A strictly parsed managed resource name.

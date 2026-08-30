@@ -4,8 +4,7 @@ mod member;
 mod member_day;
 
 pub use issue::{
-    Issue, IssueDateError, IssueSchedule, IssueScheduleError, Reference,
-    event_date_range_exclusive_end, is_overdue, issue_schedule,
+    Issue, IssueDateError, IssueSchedule, IssueScheduleError, Reference, is_overdue, issue_schedule,
 };
 pub use load::{LoadLevel, classify_load};
 pub use member::TeamMember;

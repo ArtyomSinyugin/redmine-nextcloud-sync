@@ -67,7 +67,11 @@ const PROPFIND_DEPTH_0: &str = r#"<?xml version="1.0" encoding="utf-8"?>
 
 /// The XML body for the CalDAV `calendar-query` REPORT: one request returns
 /// href, ETag and full `calendar-data` of every object in the calendar.
-const CALENDAR_QUERY_REPORT: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+/// The `calendar-query` REPORT body: VEVENTs with `getetag` + `calendar-data`,
+/// optionally restricted to a `time-range` filter inside the VEVENT comp-filter.
+fn calendar_query_report(time_range_filter: Option<&str>) -> String {
+    match time_range_filter {
+        None => r#"<?xml version="1.0" encoding="utf-8"?>
 <c:calendar-query xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">
   <d:prop>
     <d:getetag/>
@@ -78,9 +82,10 @@ const CALENDAR_QUERY_REPORT: &str = r#"<?xml version="1.0" encoding="utf-8"?>
       <c:comp-filter name="VEVENT"/>
     </c:comp-filter>
   </c:filter>
-</c:calendar-query>"#;
-
-const MUTABLE_QUERY_TEMPLATE: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+</c:calendar-query>"#
+            .to_owned(),
+        Some(filter) => format!(
+            r#"<?xml version="1.0" encoding="utf-8"?>
 <c:calendar-query xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">
   <d:prop>
     <d:getetag/>
@@ -89,11 +94,14 @@ const MUTABLE_QUERY_TEMPLATE: &str = r#"<?xml version="1.0" encoding="utf-8"?>
   <c:filter>
     <c:comp-filter name="VCALENDAR">
       <c:comp-filter name="VEVENT">
-        {}
+        {filter}
       </c:comp-filter>
     </c:comp-filter>
   </c:filter>
-</c:calendar-query>"#;
+</c:calendar-query>"#
+        ),
+    }
+}
 
 /// The start-only (open-ended) time-range filter for the mutable calendar
 /// window. `start` is the UTC midnight of the day before today (defensive
@@ -225,8 +233,7 @@ impl CalDavClient {
     ///
     /// Only on the static `REPORT` method token, which is valid by construction.
     pub async fn list_resources(&self) -> Result<Vec<super::multistatus::Resource>, Error> {
-        self.list_calendar_query(CALENDAR_QUERY_REPORT.to_owned())
-            .await
+        self.list_calendar_query(calendar_query_report(None)).await
     }
 
     /// Lists the mutable window: today and future member-day rows, plus legacy
@@ -255,7 +262,7 @@ impl CalDavClient {
                 .ok_or_else(|| Error::CalDavProtocol("midnight is not a valid time".to_owned()))?,
             chrono::Utc,
         );
-        let filter = MUTABLE_QUERY_TEMPLATE.replace("{}", &mutable_time_range_filter(start_utc));
+        let filter = calendar_query_report(Some(&mutable_time_range_filter(start_utc)));
 
         let all: Vec<super::multistatus::Resource> = self.list_calendar_query(filter).await?;
         Ok(all
