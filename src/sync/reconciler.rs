@@ -282,12 +282,7 @@ mod tests {
                 .single()
                 .expect("ts"),
         };
-        let snapshot = crate::domain::calculate_workload(
-            input.issues,
-            input.team,
-            input.in_progress_status_ids,
-            input.today,
-        );
+        let snapshot = crate::domain::calculate_workload(input.issues, input.team, input.today);
         plan_desired_events(&input, &snapshot).expect("valid plan")
     }
 

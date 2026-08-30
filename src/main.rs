@@ -219,7 +219,7 @@ async fn sync_once(app: &Application, dry_run: bool) -> Result<()> {
                 "  member {} {}: active={} overdue={} load={:?}",
                 member.member.redmine_user_id,
                 member.member.display_name,
-                member.active_issue_ids.len(),
+                member.issue_indices.len(),
                 member.overdue_issue_count,
                 member.level
             );

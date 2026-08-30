@@ -96,7 +96,12 @@ pub fn plan_desired_events(
 
     for member_workload in &snapshot.members {
         let level = member_workload.level;
-        let active_count = member_workload.active_issue_ids.len();
+        let active_count = member_workload.issue_indices.len();
+        let active_issue_ids: Vec<u64> = member_workload
+            .issue_indices
+            .iter()
+            .map(|&position| issues[position].id)
+            .collect();
 
         // One daily summary event per enabled member, even at zero load.
         let summary_ctx = RenderContext {
@@ -108,7 +113,7 @@ pub fn plan_desired_events(
         };
         let summary = build_member_summary_event(
             &member_workload.member,
-            &member_workload.active_issue_ids,
+            &active_issue_ids,
             member_workload.overdue_issue_count,
             input.today,
             input.colors,
@@ -118,10 +123,7 @@ pub fn plan_desired_events(
         desired.push(desired_from_spec(summary));
 
         // One task event per active issue that has a valid date range.
-        for &issue_id in &member_workload.active_issue_ids {
-            let Some(&position) = snapshot.issue_index.by_id.get(&issue_id) else {
-                continue;
-            };
+        for &position in &member_workload.issue_indices {
             let issue = &issues[position];
             let overdue = is_overdue(issue, input.today, input.in_progress_status_ids);
             let task_ctx = RenderContext {
@@ -247,7 +249,7 @@ mod tests {
                 .single()
                 .expect("ts"),
         };
-        let snapshot = crate::domain::calculate_workload(issues, &team, &[3], date(25));
+        let snapshot = crate::domain::calculate_workload(issues, &team, date(25));
         plan_desired_events(&input, &snapshot)
     }
 

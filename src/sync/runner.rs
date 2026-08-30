@@ -128,12 +128,7 @@ async fn build_plan(
     caldav: &CalDavClient,
     state_rows: &[ManagedObject],
 ) -> Result<(super::planner::SyncPlan, WorkloadSnapshot), Error> {
-    let workload = calculate_workload(
-        params.issues,
-        params.team,
-        params.in_progress_status_ids,
-        params.today,
-    );
+    let workload = calculate_workload(params.issues, params.team, params.today);
     let desired = plan_desired_events(
         &PlanInput {
             source_id: params.source_id,

@@ -48,7 +48,7 @@ fn run_workload(
         .map(|i| build_issue(i, member_count))
         .collect();
     let today = NaiveDate::from_ymd_opt(2026, 7, 25).expect("date");
-    calculate_workload(&issues, &team, &[3], today)
+    calculate_workload(&issues, &team, today)
 }
 
 #[divan::bench]

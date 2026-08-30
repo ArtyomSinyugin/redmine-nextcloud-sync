@@ -141,7 +141,7 @@ fn update_gauges(snapshot: &crate::domain::WorkloadSnapshot, team: &[TeamMember]
     let active_in_team = snapshot
         .members
         .iter()
-        .map(|m| m.active_issue_ids.len())
+        .map(|m| m.issue_indices.len())
         .sum::<usize>();
     let overdue_in_team = snapshot
         .members
@@ -180,7 +180,7 @@ fn update_gauges(snapshot: &crate::domain::WorkloadSnapshot, team: &[TeamMember]
         .map(|member| {
             (
                 member.member.redmine_user_id,
-                (member.active_issue_ids.len(), member.overdue_issue_count),
+                (member.issue_indices.len(), member.overdue_issue_count),
             )
         })
         .collect();
