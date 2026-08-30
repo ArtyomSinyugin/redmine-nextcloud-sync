@@ -1,6 +1,7 @@
 mod issue;
 mod load;
 mod member;
+mod member_day;
 mod workload;
 
 pub use issue::{
@@ -9,4 +10,8 @@ pub use issue::{
 };
 pub use load::{LoadLevel, classify_load};
 pub use member::TeamMember;
+pub use member_day::{
+    MemberDayCell, MemberDayProjection, ProjectionDiagnostics, ProjectionError, ProjectionWindow,
+    build_member_day_projection, projection_window,
+};
 pub use workload::{MemberWorkload, WorkloadDiagnostics, WorkloadSnapshot, calculate_workload};
