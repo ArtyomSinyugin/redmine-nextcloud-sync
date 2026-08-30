@@ -26,6 +26,7 @@ config:
   timezone: Europe/Moscow
   pollIntervalSeconds: 120
   requestTimeoutSeconds: 20
+  shutdownTimeoutSeconds: 45
   maxParallelRequests: 4
   # Allows http:// URLs for Redmine/Nextcloud. Never enable in production.
   developmentAllowHttp: false
@@ -150,8 +151,7 @@ networkPolicy:
   ingress: []
   egress: []
 
-# Must exceed the typical request timeout (default 20 s); the daemon has an
-# internal 120 s shutdown cap. No preStop sleep is needed.
+# Must be at least config.shutdownTimeoutSeconds + 10.
 terminationGracePeriodSeconds: 60
 
 podAnnotations: {}

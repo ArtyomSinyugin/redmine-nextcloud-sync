@@ -3,6 +3,7 @@ source_id = "alt-orchestra"
 timezone = "Europe/Moscow"
 poll_interval_seconds = 120
 request_timeout_seconds = 20
+shutdown_timeout_seconds = 45
 max_parallel_requests = 4
 state_path = "/var/lib/redmine-nextcloud-sync/state.sqlite3"
 listen_address = "127.0.0.1:9187"
@@ -38,4 +39,3 @@ enabled = true
 redmine_user_id = 24
 display_name = "Анна Петрова"
 enabled = true
-

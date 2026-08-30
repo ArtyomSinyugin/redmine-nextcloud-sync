@@ -136,9 +136,8 @@ separate musl/static build effort (out of scope).
   cycles, the in-flight bounded operation finishes or is cancelled by its
   timeout, the HTTP server shuts down, SQLite transactions close, and the
   process exits with status 0.
-- The daemon enforces a hard shutdown bound of 120 s; Kubernetes should set
-  `terminationGracePeriodSeconds: 60` (greater than the default 20 s request
-  timeout, less than the internal 120 s cap).
+- The daemon defaults to a 45 s shutdown bound. Kubernetes must set
+  `terminationGracePeriodSeconds` at least 10 s higher (60 s by default).
 - No preStop sleep is needed.
 
 ## Timezone

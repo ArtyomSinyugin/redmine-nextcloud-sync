@@ -141,6 +141,22 @@ impl Metrics {
         );
         (metrics, registry)
     }
+
+    pub fn set_member_workloads(&self, workloads: impl IntoIterator<Item = (u64, usize, usize)>) {
+        self.member_active_issues.clear();
+        self.member_overdue_issues.clear();
+        for (member_id, active, overdue) in workloads {
+            let member_id = member_id.to_string();
+            self.member_active_issues
+                .get_or_create(&MemberKey {
+                    member_id: member_id.clone(),
+                })
+                .set(i64::try_from(active).unwrap_or(i64::MAX));
+            self.member_overdue_issues
+                .get_or_create(&MemberKey { member_id })
+                .set(i64::try_from(overdue).unwrap_or(i64::MAX));
+        }
+    }
 }
 
 struct Global {
@@ -199,5 +215,16 @@ mod tests {
         global_metrics().active_issues.set(7);
         let output = encode_metrics();
         assert!(output.contains("redmine_nextcloud_active_issues 7"));
+    }
+
+    #[test]
+    fn removed_members_do_not_leave_stale_series() {
+        let (metrics, registry) = Metrics::new();
+        metrics.set_member_workloads([(17, 3, 1), (24, 1, 0)]);
+        metrics.set_member_workloads([(24, 2, 0)]);
+        let mut output = String::new();
+        encode(&mut output, &registry).expect("encode");
+        assert!(!output.contains("member_id=\"17\""));
+        assert!(output.contains("member_id=\"24\""));
     }
 }

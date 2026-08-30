@@ -14,6 +14,7 @@ data:
     timezone = {{ include "rncs.tomlString" .Values.config.timezone }}
     poll_interval_seconds = {{ .Values.config.pollIntervalSeconds }}
     request_timeout_seconds = {{ .Values.config.requestTimeoutSeconds }}
+    shutdown_timeout_seconds = {{ .Values.config.shutdownTimeoutSeconds }}
     max_parallel_requests = {{ .Values.config.maxParallelRequests }}
     state_path = "/var/lib/redmine-nextcloud-sync/state.sqlite3"
     listen_address = "0.0.0.0:{{ .Values.http.port }}"

@@ -73,6 +73,7 @@ check minimal 'image: "registry.altlinux.org/alt/redmine-nextcloud-sync:0.1.0"'
 check minimal "automountServiceAccountToken: false"
 check minimal "fsGroup: 65532"
 check minimal 'listen_address = "0.0.0.0:9187"'
+check minimal 'shutdown_timeout_seconds = 45'
 
 expect_ok existing-pvc -f "$CHART_DIR/ci/existing-pvc-values.yaml"
 if grep -qF "kind: PersistentVolumeClaim" "$WORK/render-existing-pvc.yaml"; then
@@ -167,6 +168,10 @@ expect_fail bad-status-id "minimum" \
 expect_fail both-ca "mutually exclusive" \
   -f "$CHART_DIR/ci/minimal-values.yaml" \
   --set tls.ca.configMapName=cm --set tls.ca.secretName=sec
+
+expect_fail short-grace "shutdownTimeoutSeconds + 10" \
+  -f "$CHART_DIR/ci/minimal-values.yaml" \
+  --set config.shutdownTimeoutSeconds=55 --set terminationGracePeriodSeconds=60
 
 echo
 if [ "$fail" -eq 0 ]; then

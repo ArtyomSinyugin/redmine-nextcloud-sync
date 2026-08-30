@@ -84,6 +84,9 @@ Domain invariants JSON Schema cannot express. Fail fast at template time.
 {{- if and .Values.metrics.serviceMonitor.enabled (not .Values.service.enabled) -}}
 {{- fail "metrics.serviceMonitor.enabled requires service.enabled=true" -}}
 {{- end -}}
+{{- if lt (int .Values.terminationGracePeriodSeconds) (add (int .Values.config.shutdownTimeoutSeconds) 10) -}}
+{{- fail "terminationGracePeriodSeconds must be at least config.shutdownTimeoutSeconds + 10" -}}
+{{- end -}}
 {{- if and .Values.image.digest (not (regexMatch `^sha256:[0-9a-f]{64}$` .Values.image.digest)) -}}
 {{- fail (printf "image.digest must match sha256:<64 hex>, got %q" .Values.image.digest) -}}
 {{- end -}}

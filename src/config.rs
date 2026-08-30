@@ -32,6 +32,8 @@ pub struct ServiceConfig {
     pub poll_interval_seconds: u64,
     #[serde(default = "default_request_timeout")]
     pub request_timeout_seconds: u64,
+    #[serde(default = "default_shutdown_timeout")]
+    pub shutdown_timeout_seconds: u64,
     #[serde(default = "default_max_parallel_requests")]
     pub max_parallel_requests: usize,
     #[serde(default = "default_state_path")]
@@ -175,6 +177,10 @@ impl Config {
             "service.request_timeout_seconds",
             self.service.request_timeout_seconds,
         )?;
+        validate_positive(
+            "service.shutdown_timeout_seconds",
+            self.service.shutdown_timeout_seconds,
+        )?;
         if self.service.max_parallel_requests == 0 {
             return Err(validation(
                 "service.max_parallel_requests must be greater than zero",
@@ -264,29 +270,6 @@ impl Config {
         require_secret(environment, &self.redmine.api_key_env)?;
         require_secret(environment, &self.nextcloud.app_password_env)?;
 
-        let state_directory = self
-            .service
-            .state_path
-            .parent()
-            .filter(|path| !path.as_os_str().is_empty())
-            .ok_or_else(|| validation("service.state_path must have a parent directory"))?;
-        let metadata =
-            fs::metadata(state_directory).map_err(|source| ConfigError::StateDirectory {
-                path: state_directory.to_path_buf(),
-                source,
-            })?;
-        if !metadata.is_dir() {
-            return Err(validation(format!(
-                "state directory {} is not a directory",
-                state_directory.display()
-            )));
-        }
-        if metadata.permissions().readonly() {
-            return Err(validation(format!(
-                "state directory {} is read-only",
-                state_directory.display()
-            )));
-        }
         if let Some(ca_file) = &self.service.ca_file {
             let metadata = fs::metadata(ca_file).map_err(|source| ConfigError::CaFile {
                 path: ca_file.clone(),
@@ -327,12 +310,6 @@ pub enum ConfigError {
     Parse(#[from] toml::de::Error),
     #[error("invalid configuration: {0}")]
     Validation(String),
-    #[error("cannot access state directory {path}: {source}")]
-    StateDirectory {
-        path: PathBuf,
-        #[source]
-        source: std::io::Error,
-    },
     #[error("cannot access CA file {path}: {source}")]
     CaFile {
         path: PathBuf,
@@ -422,6 +399,10 @@ const fn default_request_timeout() -> u64 {
     20
 }
 
+const fn default_shutdown_timeout() -> u64 {
+    45
+}
+
 const fn default_max_parallel_requests() -> usize {
     4
 }
@@ -496,6 +477,7 @@ display_name = "Иван Иванов"
 
         assert_eq!(config.service.poll_interval_seconds, 120);
         assert_eq!(config.service.request_timeout_seconds, 20);
+        assert_eq!(config.service.shutdown_timeout_seconds, 45);
         assert_eq!(config.service.max_parallel_requests, 4);
         assert_eq!(config.redmine.page_size, 100);
         assert_eq!(config.colors.free, "#607D8B");

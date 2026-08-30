@@ -129,7 +129,7 @@ pub async fn sync_cycle(
                     result: "failure".into(),
                 })
                 .inc();
-            runtime.readiness.failure(error.to_string());
+            runtime.readiness.failure(error);
         }
     }
 
@@ -184,23 +184,13 @@ fn update_gauges(snapshot: &crate::domain::WorkloadSnapshot, team: &[TeamMember]
             )
         })
         .collect();
-    for member in team.iter().filter(|member| member.enabled) {
-        let id = member.redmine_user_id.to_string();
+    metrics.set_member_workloads(team.iter().filter(|member| member.enabled).map(|member| {
         let (active, overdue) = loads
             .get(&member.redmine_user_id)
             .copied()
             .unwrap_or((0, 0));
-        metrics
-            .member_active_issues
-            .get_or_create(&crate::telemetry::MemberKey {
-                member_id: id.clone(),
-            })
-            .set(i64::try_from(active).unwrap_or(0));
-        metrics
-            .member_overdue_issues
-            .get_or_create(&crate::telemetry::MemberKey { member_id: id })
-            .set(i64::try_from(overdue).unwrap_or(0));
-    }
+        (member.redmine_user_id, active, overdue)
+    }));
 }
 
 /// Runs the service until a shutdown signal arrives.
@@ -228,6 +218,7 @@ pub async fn run(config: &Config) -> Result<(), Error> {
         cancel_rx.clone(),
     ));
     let mut loop_task = tokio::spawn(poll_loop(runtime, cancel_rx));
+    let shutdown_timeout = Duration::from_secs(config.service.shutdown_timeout_seconds);
 
     let exit = tokio::select! {
         signal = wait_for_shutdown() => {
@@ -245,14 +236,14 @@ pub async fn run(config: &Config) -> Result<(), Error> {
 
     match exit {
         Exit::Http(error) => {
-            let _ = tokio::time::timeout(Duration::from_secs(120), loop_task).await;
+            let _ = tokio::time::timeout(shutdown_timeout, loop_task).await;
             Err(error)
         }
         Exit::Poll(error) => {
-            let _ = tokio::time::timeout(Duration::from_secs(5), http_task).await;
+            let _ = tokio::time::timeout(shutdown_timeout, http_task).await;
             Err(error)
         }
-        Exit::Signal => tokio::time::timeout(Duration::from_secs(120), async {
+        Exit::Signal => tokio::time::timeout(shutdown_timeout, async {
             let (poll, http) = tokio::join!(loop_task, http_task);
             poll.map_err(|error| Error::Service(format!("poll loop task failed: {error}")))?;
             task_result("http server", http)

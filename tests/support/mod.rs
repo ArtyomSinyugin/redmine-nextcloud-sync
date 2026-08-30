@@ -22,6 +22,7 @@ pub fn service_config() -> ServiceConfig {
         timezone: chrono_tz::Tz::Europe__Moscow,
         poll_interval_seconds: 120,
         request_timeout_seconds: 20,
+        shutdown_timeout_seconds: 45,
         max_parallel_requests: 4,
         state_path: std::path::PathBuf::from("/tmp/state.sqlite3"),
         listen_address: "127.0.0.1:9187".to_owned(),

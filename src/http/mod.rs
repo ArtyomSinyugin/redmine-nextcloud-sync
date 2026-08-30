@@ -16,7 +16,27 @@ pub struct ReadinessState {
 #[derive(Debug, Default)]
 struct Inner {
     last_success_at_unix: Option<i64>,
-    last_error: Option<String>,
+    last_error: Option<ReadinessReason>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReadinessStatus {
+    Ok,
+    Degraded,
+    NotReady,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReadinessReason {
+    NeverSynchronized,
+    LastSuccessStale,
+    RedmineUnavailable,
+    NextcloudUnavailable,
+    StateUnavailable,
+    OwnershipConflict,
+    ProtocolError,
 }
 
 impl ReadinessState {
@@ -33,12 +53,12 @@ impl ReadinessState {
 
     /// Records a failed sync cycle with a bounded, secret-free reason.
     ///
-    pub fn failure(&self, reason: String) {
+    pub fn failure(&self, error: &crate::error::Error) {
         let mut inner = self
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        inner.last_error = Some(reason);
+        inner.last_error = Some(ReadinessReason::from(error));
     }
 
     /// Returns readiness as of `now_unix`: ready when a successful sync happened
@@ -48,14 +68,52 @@ impl ReadinessState {
         &self,
         now_unix: i64,
         max_age_seconds: i64,
-    ) -> (bool, Option<i64>, Option<String>) {
+    ) -> (ReadinessStatus, Option<i64>, Option<ReadinessReason>) {
         let inner = self
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let last = inner.last_success_at_unix;
-        let ready = last.is_some_and(|at| now_unix.saturating_sub(at) <= max_age_seconds);
-        (ready, last, inner.last_error.clone())
+        let fresh = last.is_some_and(|at| now_unix.saturating_sub(at) <= max_age_seconds);
+        if fresh {
+            let status = if inner.last_error.is_some() {
+                ReadinessStatus::Degraded
+            } else {
+                ReadinessStatus::Ok
+            };
+            return (status, last, inner.last_error);
+        }
+        let reason = inner.last_error.or(if last.is_some() {
+            Some(ReadinessReason::LastSuccessStale)
+        } else {
+            Some(ReadinessReason::NeverSynchronized)
+        });
+        (ReadinessStatus::NotReady, last, reason)
+    }
+}
+
+impl From<&crate::error::Error> for ReadinessReason {
+    fn from(error: &crate::error::Error) -> Self {
+        use crate::error::Error;
+        match error {
+            Error::RedmineAuthentication
+            | Error::RedmineRequest { .. }
+            | Error::RedmineUnexpectedStatus { .. }
+            | Error::RedmineIncompleteSnapshot { .. } => Self::RedmineUnavailable,
+            Error::NextcloudAuthentication | Error::CalDavRequest { .. } => {
+                Self::NextcloudUnavailable
+            }
+            Error::StateDatabase(_) => Self::StateUnavailable,
+            Error::OwnershipConflict { .. } => Self::OwnershipConflict,
+            Error::Configuration(_)
+            | Error::RedmineProtocol(_)
+            | Error::CalDavProtocol(_)
+            | Error::MissingEntityTag { .. }
+            | Error::CalDavConflict(_)
+            | Error::CalendarPayload(_)
+            | Error::Service(_)
+            | Error::InvalidUrl(_) => Self::ProtocolError,
+        }
     }
 }
 
@@ -87,16 +145,16 @@ async fn shutdown_on_cancel(mut cancel: tokio::sync::watch::Receiver<bool>) {
 
 #[derive(serde::Serialize)]
 struct HealthResponse {
-    status: &'static str,
+    status: ReadinessStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
     last_successful_sync_unix: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    reason: Option<String>,
+    reason: Option<ReadinessReason>,
 }
 
 async fn live_handler() -> Json<HealthResponse> {
     Json(HealthResponse {
-        status: "ok",
+        status: ReadinessStatus::Ok,
         last_successful_sync_unix: None,
         reason: None,
     })
@@ -109,21 +167,21 @@ fn ready_handler(
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
-    let (ready, last, reason) = readiness.check(now, max_age_seconds);
-    if ready {
+    let (status, last, reason) = readiness.check(now, max_age_seconds);
+    if status != ReadinessStatus::NotReady {
         return (
             StatusCode::OK,
             Json(HealthResponse {
-                status: "ok",
+                status,
                 last_successful_sync_unix: last,
-                reason: None,
+                reason,
             }),
         );
     }
     (
         StatusCode::SERVICE_UNAVAILABLE,
         Json(HealthResponse {
-            status: "not_ready",
+            status,
             last_successful_sync_unix: last,
             reason,
         }),
@@ -164,17 +222,23 @@ mod tests {
     #[test]
     fn readiness_requires_recent_success() {
         let state = ReadinessState::default();
-        assert_eq!(state.check(1000, 600), (false, None, None));
+        assert_eq!(
+            state.check(1000, 600),
+            (
+                ReadinessStatus::NotReady,
+                None,
+                Some(ReadinessReason::NeverSynchronized)
+            )
+        );
 
         state.success(900);
-        assert!(state.check(1000, 600).0);
-        assert!(!state.check(2000, 600).0);
+        assert_eq!(state.check(1000, 600).0, ReadinessStatus::Ok);
+        assert_eq!(state.check(2000, 600).0, ReadinessStatus::NotReady);
 
-        state.failure("nextcloud authentication failed".to_owned());
-        let (ready, _, reason) = state.check(1000, 600);
-        // A recent success still keeps the service ready; the error is reported.
-        assert!(ready);
-        assert_eq!(reason.as_deref(), Some("nextcloud authentication failed"));
+        state.failure(&crate::error::Error::NextcloudAuthentication);
+        let (status, _, reason) = state.check(1000, 600);
+        assert_eq!(status, ReadinessStatus::Degraded);
+        assert_eq!(reason, Some(ReadinessReason::NextcloudUnavailable));
     }
 
     #[test]
@@ -184,5 +248,6 @@ mod tests {
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         let parsed = serde_json::to_value(body.0).expect("json");
         assert_eq!(parsed["status"], "not_ready");
+        assert_eq!(parsed["reason"], "never_synchronized");
     }
 }
