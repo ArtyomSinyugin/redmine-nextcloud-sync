@@ -237,8 +237,14 @@ impl Config {
             &self.redmine.additional_calendar_status_ids,
             false,
         )?;
+        let additional: HashSet<u64> = self
+            .redmine
+            .additional_calendar_status_ids
+            .iter()
+            .copied()
+            .collect();
         for id in &self.redmine.in_progress_status_ids {
-            if self.redmine.additional_calendar_status_ids.contains(id) {
+            if additional.contains(id) {
                 return Err(validation(format!(
                     "redmine status id {id} is present in both in_progress_status_ids and additional_calendar_status_ids"
                 )));

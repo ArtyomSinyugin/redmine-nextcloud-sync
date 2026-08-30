@@ -320,21 +320,15 @@ fn task_summary(
     overdue: bool,
     issue_url: &str,
 ) -> String {
-    let base = if is_in_progress {
-        format!(
-            "[{}] {} · {} · {}",
-            member.display_name,
-            issue.status.name,
-            issue_url,
-            load_label(level, in_progress_count)
-        )
-    } else {
+    let mut base = format!(
+        "[{}] {} · {}",
+        member.display_name, issue.status.name, issue_url
+    );
+    if is_in_progress {
         // Display-only issues must not look like they count toward the WIP.
-        format!(
-            "[{}] {} · {}",
-            member.display_name, issue.status.name, issue_url
-        )
-    };
+        base.push_str(" · ");
+        base.push_str(&load_label(level, in_progress_count));
+    }
     if overdue {
         format!("{OVERDUE_PREFIX}{base}")
     } else {
