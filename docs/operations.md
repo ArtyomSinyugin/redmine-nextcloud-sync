@@ -14,7 +14,7 @@
 ## Установка из RPM
 
 ```shell
-rpm -i redmine-nextcloud-sync-0.1.0-alt1.x86_64.rpm
+rpm -i redmine-nextcloud-sync-0.2.0-alt1.x86_64.rpm
 systemctl daemon-reload
 systemd-tmpfiles --create
 systemd-sysusers
@@ -30,12 +30,27 @@ systemd-sysusers
 1. Создайте отдельного интеграционного пользователя с правом только на чтение
    задач нужных проектов (без права изменять задачи).
 2. Получите API key этого пользователя.
-3. Найдите числовой ID статуса «В работе»:
+3. Найдите числовые ID статусов:
 
    ```shell
    export REDMINE_API_KEY='...'
    redmine-nextcloud-sync --config /etc/redmine-nextcloud-sync/config.toml list-redmine-statuses
    ```
+
+   Пример вывода (значения иллюстративные, не копируйте без проверки):
+
+   ```text
+   ID     Name                 Closing
+   1      Новая                false
+   3      В работе             false
+   4      Обратная связь       false
+   5      Решена               true
+   6      Приостановлено       false
+   ```
+
+   `in_progress_status_ids` — статусы, влияющие на WIP/загрузку и просрочку.
+   `additional_calendar_status_ids` — дополнительные статусы, отображаемые в
+   календаре, но исключённые из WIP, загрузки и просрочки.
 
 4. Соберите `project_ids` и идентификаторы участников команды:
 
@@ -43,7 +58,7 @@ systemd-sysusers
    redmine-nextcloud-sync --config ... list-active-assignees
    ```
 
-5. Заполните `[redmine]` и `[[team.members]]` в `config.toml`.
+5. Заполните `[redmine]` (оба списка статусов) и `[[team.members]]` в `config.toml`.
 
 ### Nextcloud
 

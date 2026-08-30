@@ -1,6 +1,6 @@
 %define _binary_payload w9.gzdio
 Name:           redmine-nextcloud-sync
-Version:        0.1.0
+Version:        0.2.0
 Release:        %mkrel 1
 Summary:        One-way Redmine workload synchronization to a Nextcloud calendar
 
@@ -58,6 +58,11 @@ install -m 0644 packaging/alt/%{name}.tmpfiles %{buildroot}%{_tmpfilesdir}/%{nam
 %{_tmpfilesdir}/%{name}.tmpfiles
 
 %changelog
+* Sun Aug 30 2026 Artyom Sinyugin <writers@altlinux.org> - 0.2.0-1
+- Display-only Redmine statuses (additional_calendar_status_ids): shown in
+  the calendar and member summaries, excluded from WIP/overdue.
+- Full canonical issue URLs in event summary, description and URL property;
+  status name shown in task events.
 * Sat Aug 29 2026 Artyom Sinyugin <writers@altlinux.org> - 0.1.0-1
 - Initial package: binary, hardened systemd unit, sysusers/tmpfiles and
   example configuration with secrets kept in /etc/sysconfig (0600).
