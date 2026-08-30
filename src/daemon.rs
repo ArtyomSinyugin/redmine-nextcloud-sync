@@ -306,15 +306,31 @@ pub async fn poll_loop(runtime: Arc<Runtime>, mut cancel: tokio::sync::watch::Re
         let succeeded = match &result {
             Ok(outcome) => {
                 backoff = 0;
+                let active_in_team = outcome
+                    .workload
+                    .members
+                    .iter()
+                    .map(|member| member.issue_indices.len())
+                    .sum::<usize>();
                 tracing::info!(
                     run_id = %dtstamp,
                     fetched_issues = outcome.fetched_issues,
+                    active_in_team,
+                    issues_outside_team = outcome.workload.diagnostics.issues_outside_team,
+                    issues_unassigned = outcome.workload.diagnostics.issues_unassigned,
                     created = outcome.created,
                     updated = outcome.updated,
                     deleted = outcome.deleted,
                     duration_ms = started.elapsed().as_millis(),
                     "sync completed"
                 );
+                if active_in_team == 0 && outcome.workload.diagnostics.issues_outside_team > 0 {
+                    tracing::warn!(
+                        fetched_issues = outcome.fetched_issues,
+                        issues_outside_team = outcome.workload.diagnostics.issues_outside_team,
+                        "no Redmine assignee matches the enabled team; verify teamMembers.redmineUserId"
+                    );
+                }
                 true
             }
             Err(error) => {

@@ -244,8 +244,49 @@ async fn check(app: &Application, write_test: bool) -> Result<()> {
     println!("secrets: api_key=[REDACTED] app_password=[REDACTED]");
 
     match app.redmine.fetch_issue_statuses().await {
-        Ok(statuses) => println!("redmine: reachable, {} statuses visible", statuses.len()),
+        Ok(statuses) => {
+            println!("redmine: reachable, {} statuses visible", statuses.len());
+            let missing: Vec<u64> = app
+                .in_progress_status_ids
+                .iter()
+                .copied()
+                .filter(|configured| !statuses.iter().any(|status| status.id == *configured))
+                .collect();
+            if !missing.is_empty() {
+                bail!("configured Redmine status IDs are not visible: {missing:?}");
+            }
+        }
         Err(error) => bail!("redmine check failed: {error}"),
+    }
+
+    let issues = app
+        .redmine
+        .fetch_active_issues()
+        .await
+        .map_err(|error| anyhow::anyhow!("redmine snapshot check failed: {error}"))?;
+    let today = chrono::Utc::now().with_timezone(&app.timezone).date_naive();
+    let workload = redmine_nextcloud_sync::domain::calculate_workload(&issues, &app.team, today);
+    let matched = workload
+        .members
+        .iter()
+        .map(|member| member.issue_indices.len())
+        .sum::<usize>();
+    println!(
+        "redmine snapshot: fetched={} matched_team={} outside_team={} unassigned={}",
+        issues.len(),
+        matched,
+        workload.diagnostics.issues_outside_team,
+        workload.diagnostics.issues_unassigned
+    );
+    if issues.is_empty() {
+        println!(
+            "redmine snapshot warning: no issues matched projectIds/inProgressStatusIds; verify filters and API visibility"
+        );
+    } else if matched == 0 && workload.diagnostics.issues_outside_team > 0 {
+        println!(
+            "redmine snapshot warning: no assignee matches teamMembers.redmineUserId; active assignees follow"
+        );
+        print_assignees(&issues);
     }
 
     match caldav.check_calendar().await {
@@ -292,21 +333,25 @@ async fn list_redmine_statuses(redmine: RedmineClient) -> Result<()> {
 
 async fn list_active_assignees(redmine: RedmineClient) -> Result<()> {
     let issues = redmine.fetch_active_issues().await?;
+    print_assignees(&issues);
+    Ok(())
+}
+
+fn print_assignees(issues: &[redmine_nextcloud_sync::domain::Issue]) {
     let mut assignees: std::collections::BTreeMap<u64, String> = std::collections::BTreeMap::new();
-    for issue in &issues {
+    for issue in issues {
         if let Some(assignee) = &issue.assigned_to {
             assignees.insert(assignee.id, assignee.name.clone());
         }
     }
     if assignees.is_empty() {
         println!("no active issues with an assignee");
-        return Ok(());
+        return;
     }
     println!("{:<8} Name", "ID");
     for (id, name) in &assignees {
         println!("{id:<8} {name}");
     }
-    Ok(())
 }
 
 #[cfg(test)]
