@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 use crate::{
     calendar::ColorPalette,
-    domain::{Issue, TeamMember, WorkloadSnapshot, build_member_day_projection, projection_window},
+    domain::{Issue, TeamMember, build_member_day_projection, projection_window},
     error::Error,
     nextcloud::{caldav::CalDavClient, entity_tag::EntityTag},
     state::{ManagedObject, RunCounters, RunRecord, StateRepository},
@@ -30,7 +30,8 @@ pub struct SyncOutcome {
     /// One-time legacy cutover counters (zero after the first post-cutover run).
     pub legacy_truncated: usize,
     pub legacy_deleted: usize,
-    pub workload: WorkloadSnapshot,
+    /// The single daily projection built for this cycle (today view = row 0).
+    pub projection: crate::domain::MemberDayProjection,
 }
 
 /// Parameters for one reconciliation cycle.
@@ -66,14 +67,14 @@ pub async fn run_sync_once(
     state: &StateRepository,
 ) -> Result<SyncOutcome, Error> {
     let state_rows = state.list_managed(params.source_id)?;
-    let (plan, workload) = build_plan(params, caldav, &state_rows).await?;
+    let (plan, projection) = build_plan(params, caldav, &state_rows).await?;
     ensure_same_local_date(params)?;
     apply_plan(ApplyPlan {
         params,
         caldav,
         state,
         plan,
-        workload,
+        projection,
         run: Some((Uuid::new_v4().to_string(), now_rfc3339())),
     })
     .await
@@ -89,7 +90,7 @@ pub async fn build_plan_only(
     params: &RunParams<'_>,
     caldav: &CalDavClient,
     state_rows: &[ManagedObject],
-) -> Result<(super::planner::SyncPlan, WorkloadSnapshot), Error> {
+) -> Result<(super::planner::SyncPlan, crate::domain::MemberDayProjection), Error> {
     build_plan(params, caldav, state_rows).await
 }
 
@@ -113,7 +114,7 @@ pub async fn run_sync_dry_run(
             deleted: plan.deletes.len(),
             legacy_truncated: plan.legacy_truncations.len(),
             legacy_deleted: plan.legacy_deletes.len(),
-            workload,
+            projection: workload,
         },
         plan,
     ))
@@ -123,7 +124,7 @@ async fn build_plan(
     params: &RunParams<'_>,
     caldav: &CalDavClient,
     state_rows: &[ManagedObject],
-) -> Result<(super::planner::SyncPlan, WorkloadSnapshot), Error> {
+) -> Result<(super::planner::SyncPlan, crate::domain::MemberDayProjection), Error> {
     let window = projection_window(params.today, params.calendar_days_ahead)
         .map_err(|error| Error::CalendarPayload(error.to_string()))?;
     let projection = build_member_day_projection(
@@ -166,35 +167,7 @@ async fn build_plan(
         params.dtstamp,
     )?;
 
-    Ok((plan, projection_today_snapshot(&projection)))
-}
-
-/// The current workload as a view over the projection's today cells: one thin
-/// conversion instead of a second independent WIP implementation. Overdue is
-/// an independent diagnostic (in-progress issues with `due < today`) that
-/// never affects the member-day WIP level.
-fn projection_today_snapshot(projection: &crate::domain::MemberDayProjection) -> WorkloadSnapshot {
-    let day_count = projection.window.day_count();
-    let mut members = Vec::with_capacity(projection.members.len());
-    for (member_index, member) in projection.members.iter().enumerate() {
-        let cell = &projection.cells[member_index * day_count];
-        members.push(crate::domain::MemberWorkload {
-            member: member.clone(),
-            tracked_issue_indices: cell.issue_indices.clone(),
-            in_progress_issue_count: cell.in_progress_count,
-            overdue_issue_count: cell.overdue_count,
-            level: cell.level,
-        });
-    }
-    WorkloadSnapshot {
-        members,
-        diagnostics: crate::domain::WorkloadDiagnostics {
-            issues_unassigned: projection.diagnostics.unassigned,
-            issues_outside_team: projection.diagnostics.outside_team,
-            issues_without_dates: 0,
-            issues_invalid_date_range: projection.diagnostics.invalid_date_ranges,
-        },
-    }
+    Ok((plan, projection))
 }
 
 /// Refuses to write when the local calendar date has rolled over since the
@@ -226,7 +199,7 @@ struct ApplyPlan<'a> {
     caldav: &'a CalDavClient,
     state: &'a StateRepository,
     plan: super::planner::SyncPlan,
-    workload: WorkloadSnapshot,
+    projection: crate::domain::MemberDayProjection,
     run: Option<(String, String)>,
 }
 
@@ -237,7 +210,7 @@ async fn apply_plan(inputs: ApplyPlan<'_>) -> Result<SyncOutcome, Error> {
         caldav,
         state,
         plan,
-        workload,
+        projection,
         run,
     } = inputs;
     let mut outcome = SyncOutcome {
@@ -247,7 +220,7 @@ async fn apply_plan(inputs: ApplyPlan<'_>) -> Result<SyncOutcome, Error> {
         deleted: 0,
         legacy_truncated: 0,
         legacy_deleted: 0,
-        workload,
+        projection,
     };
     let mut deletes: Vec<(String, String, String)> = plan
         .orphaned_state

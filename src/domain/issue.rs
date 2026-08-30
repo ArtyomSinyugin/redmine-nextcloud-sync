@@ -21,47 +21,12 @@ pub struct Issue {
     pub updated_on: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct AllDayRange {
-    pub start: NaiveDate,
-    pub end_exclusive: NaiveDate,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum IssueDateError {
     #[error("start date {start} is later than due date {due}")]
     StartAfterDue { start: NaiveDate, due: NaiveDate },
     #[error("cannot calculate exclusive end date after {date}")]
     EndDateOverflow { date: NaiveDate },
-}
-
-/// Convert Redmine's inclusive dates to an iCalendar all-day range.
-///
-/// `Ok(None)` means the issue has no dates and must only appear in a member summary.
-///
-/// # Errors
-///
-/// Returns an error when the start is after the due date or the exclusive end date
-/// cannot be represented.
-pub fn event_date_range(issue: &Issue) -> Result<Option<AllDayRange>, IssueDateError> {
-    match (issue.start_date, issue.due_date) {
-        (Some(start), Some(due)) if start > due => {
-            Err(IssueDateError::StartAfterDue { start, due })
-        }
-        (Some(start), Some(due)) => Ok(Some(AllDayRange {
-            start,
-            end_exclusive: next_day(due)?,
-        })),
-        (None, Some(due)) => Ok(Some(AllDayRange {
-            start: due,
-            end_exclusive: next_day(due)?,
-        })),
-        (Some(start), None) => Ok(Some(AllDayRange {
-            start,
-            end_exclusive: next_day(start)?,
-        })),
-        (None, None) => Ok(None),
-    }
 }
 
 /// Returns the exclusive end date (`date + 1 day`) for an all-day event.
@@ -179,53 +144,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn converts_start_and_due_to_exclusive_range() {
-        let range = event_date_range(&issue(Some(date(13)), Some(date(24))))
-            .expect("date range must be valid")
-            .expect("calendar range must exist");
-
-        assert_eq!(range.start, date(13));
-        assert_eq!(range.end_exclusive, date(25));
-    }
-
-    #[test]
-    fn converts_due_only_to_one_day_range() {
-        let range = event_date_range(&issue(None, Some(date(24))))
-            .expect("date range must be valid")
-            .expect("calendar range must exist");
-
-        assert_eq!(range.start, date(24));
-        assert_eq!(range.end_exclusive, date(25));
-    }
-
-    #[test]
-    fn converts_start_only_to_one_day_range() {
-        let range = event_date_range(&issue(Some(date(13)), None))
-            .expect("date range must be valid")
-            .expect("calendar range must exist");
-
-        assert_eq!(range.start, date(13));
-        assert_eq!(range.end_exclusive, date(14));
-    }
-
-    #[test]
-    fn returns_none_when_both_dates_are_missing() {
-        assert_eq!(
-            event_date_range(&issue(None, None)).expect("missing dates are not an error"),
-            None
-        );
-    }
-
-    #[test]
-    fn rejects_start_after_due() {
-        assert!(matches!(
-            event_date_range(&issue(Some(date(25)), Some(date(24)))),
-            Err(IssueDateError::StartAfterDue { .. })
-        ));
-    }
-
-    /// Table from the member-day plan: created = 2026-07-10, timezone UTC.
     #[test]
     fn issue_schedule_matrix() {
         let tz = Tz::UTC;

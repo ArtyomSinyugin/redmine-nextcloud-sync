@@ -2,15 +2,13 @@ use chrono::{DateTime, NaiveDate, Utc};
 use icalendar::{Calendar, Component, Event, EventLike, Property};
 use sha2::Digest;
 
-use crate::domain::{Issue, LoadLevel, TeamMember, classify_load};
+use crate::domain::{Issue, LoadLevel, TeamMember};
 use crate::redmine::issue_url;
 
 /// Producer identifier written into `PRODID`.
 const PRODUCER_ID: &str = "-//ALT Team//redmine-nextcloud-sync//RU";
 /// Domain suffix for stable event UIDs.
 const UID_DOMAIN: &str = "redmine-nextcloud-sync";
-/// Marker prefix that makes overdue events recognizable without color vision.
-const OVERDUE_PREFIX: &str = "⚠ ПРОСРОЧЕНО · ";
 
 /// Configurable event colors (RFC 7986 `COLOR` property).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,16 +29,6 @@ impl ColorPalette {
             LoadLevel::Low => &self.low,
             LoadLevel::Normal => &self.normal,
             LoadLevel::High => &self.high,
-        }
-    }
-
-    /// Returns the color of an issue event: overdue wins over load level.
-    #[must_use]
-    pub fn for_issue(&self, level: LoadLevel, overdue: bool) -> &str {
-        if overdue {
-            &self.overdue
-        } else {
-            self.for_level(level)
         }
     }
 }
@@ -170,146 +158,6 @@ impl EventSpec {
         }
         Ok(render_calendar(self.uid.clone(), event))
     }
-}
-
-/// Builds the logical spec of a task event.
-///
-/// # Errors
-///
-/// Returns [`CalendarError::IssueDate`] when the all-day range is invalid and
-/// [`CalendarError::IssueWithoutDates`] when the issue has no dates at all.
-#[allow(clippy::too_many_arguments)]
-pub fn build_task_event(
-    issue: &Issue,
-    member: &TeamMember,
-    level: LoadLevel,
-    in_progress_count: usize,
-    is_in_progress: bool,
-    overdue: bool,
-    colors: &ColorPalette,
-    ctx: RenderContext<'_>,
-) -> Result<EventSpec, CalendarError> {
-    let range = crate::domain::event_date_range(issue)?;
-    let Some(range) = range else {
-        return Err(CalendarError::IssueWithoutDates);
-    };
-
-    let RenderContext {
-        source_id,
-        redmine_base_url,
-        ..
-    } = ctx;
-    let issue_url = issue_url(redmine_base_url, issue.id).to_string();
-    let uid = format!("rm-{source_id}-issue-{}@{UID_DOMAIN}", issue.id);
-    let summary = task_summary(
-        member,
-        issue,
-        level,
-        in_progress_count,
-        is_in_progress,
-        overdue,
-        &issue_url,
-    );
-    let description =
-        task_description(issue, member, level, in_progress_count, overdue, &issue_url);
-    let color = colors.for_issue(level, overdue).to_owned();
-
-    let mut categories: Vec<&str> = vec!["REDMINE", "WORKLOAD", load_category(level)];
-    if overdue {
-        categories.push("OVERDUE");
-    }
-
-    let mut x_properties: Vec<(&'static str, String)> = vec![
-        ("X-REDMINE-SOURCE-ID", source_id.to_owned()),
-        ("X-REDMINE-ISSUE-ID", issue.id.to_string()),
-        ("X-REDMINE-PROJECT-ID", issue.project.id.to_string()),
-        ("X-REDMINE-STATUS-ID", issue.status.id.to_string()),
-    ];
-    if let Some(assignee) = &issue.assigned_to {
-        x_properties.push(("X-REDMINE-ASSIGNEE-ID", assignee.id.to_string()));
-    }
-    x_properties.push(("X-WORKLOAD-LEVEL", level.as_str().to_owned()));
-    if overdue {
-        x_properties.push(("X-REDMINE-OVERDUE", "TRUE".to_owned()));
-    }
-    x_properties.push(("X-SYNC-OWNER", UID_DOMAIN.to_owned()));
-
-    Ok(EventSpec {
-        uid,
-        name: crate::sync::ManagedResourceName::render(
-            source_id,
-            crate::sync::ManagedKind::Task,
-            &issue.id.to_string(),
-        ),
-        kind: crate::sync::ManagedKind::Task,
-        object_id: issue.id.to_string(),
-        start: range.start,
-        end_exclusive: range.end_exclusive,
-        summary,
-        description,
-        color,
-        categories: categories.join(","),
-        url: Some(issue_url),
-        x_properties,
-    })
-}
-
-/// Builds the daily member summary event.
-///
-/// # Errors
-///
-/// Returns an error only on date overflow.
-pub fn build_member_summary_event(
-    member: &TeamMember,
-    tracked_issues: &[&Issue],
-    in_progress_count: usize,
-    overdue_count: usize,
-    today: NaiveDate,
-    colors: &ColorPalette,
-    ctx: RenderContext<'_>,
-) -> Result<EventSpec, CalendarError> {
-    let RenderContext {
-        source_id,
-        redmine_base_url,
-        ..
-    } = ctx;
-    let level = classify_load(in_progress_count);
-    let uid = format!(
-        "rm-{source_id}-summary-{}@{UID_DOMAIN}",
-        member.redmine_user_id
-    );
-    let summary = summary_title(member, level, in_progress_count, overdue_count);
-    let description = summary_description(
-        member,
-        tracked_issues,
-        redmine_base_url,
-        in_progress_count,
-        overdue_count,
-    );
-
-    Ok(EventSpec {
-        uid,
-        name: crate::sync::ManagedResourceName::render(
-            source_id,
-            crate::sync::ManagedKind::MemberSummary,
-            &member.redmine_user_id.to_string(),
-        ),
-        kind: crate::sync::ManagedKind::MemberSummary,
-        object_id: member.redmine_user_id.to_string(),
-        start: today,
-        end_exclusive: crate::domain::event_date_range_exclusive_end(today)?,
-        summary,
-        description,
-        color: colors.for_level(level).to_owned(),
-        categories: format!("REDMINE,WORKLOAD-SUMMARY,{}", load_category(level)),
-        url: None,
-        x_properties: vec![
-            ("X-REDMINE-SOURCE-ID", source_id.to_owned()),
-            ("X-REDMINE-ASSIGNEE-ID", member.redmine_user_id.to_string()),
-            ("X-WORKLOAD-LEVEL", level.as_str().to_owned()),
-            ("X-SYNC-OWNER", UID_DOMAIN.to_owned()),
-        ],
-    })
 }
 
 /// Builds the logical spec of one daily per-member row.
@@ -442,125 +290,6 @@ fn member_day_description(
     lines.push("Управляется автоматически. Не редактировать.".to_owned());
     lines.join("\n")
 }
-
-fn task_summary(
-    member: &TeamMember,
-    issue: &Issue,
-    level: LoadLevel,
-    in_progress_count: usize,
-    is_in_progress: bool,
-    overdue: bool,
-    issue_url: &str,
-) -> String {
-    let mut base = format!(
-        "[{}] {} · {}",
-        member.display_name, issue.status.name, issue_url
-    );
-    if is_in_progress {
-        // Display-only issues must not look like they count toward the WIP.
-        base.push_str(" · ");
-        base.push_str(&load_label(level, in_progress_count));
-    }
-    if overdue {
-        format!("{OVERDUE_PREFIX}{base}")
-    } else {
-        base
-    }
-}
-
-fn task_description(
-    issue: &Issue,
-    member: &TeamMember,
-    level: LoadLevel,
-    in_progress_count: usize,
-    overdue: bool,
-    issue_url: &str,
-) -> String {
-    let mut lines = vec![
-        "Источник: Redmine".to_owned(),
-        format!("Ссылка на задачу: {issue_url}"),
-        format!("Исполнитель: {}", member.display_name),
-        format!("Статус: {}", issue.status.name),
-    ];
-    match issue.start_date {
-        Some(start) => lines.push(format!("Дата начала: {start}")),
-        None => lines.push("Дата начала: не указана".to_owned()),
-    }
-    match issue.due_date {
-        Some(due) => lines.push(format!("Срок: {due}")),
-        None => lines.push("Срок завершения: не указан".to_owned()),
-    }
-    if overdue {
-        lines.push("Задача просрочена".to_owned());
-    }
-    lines.push(format!(
-        "Задач в работе у сотрудника: {in_progress_count} ({})",
-        load_level_name(level)
-    ));
-    lines.push("Управляется автоматически. Не редактировать.".to_owned());
-    lines.join("\n")
-}
-
-fn summary_title(
-    member: &TeamMember,
-    level: LoadLevel,
-    active_count: usize,
-    overdue_count: usize,
-) -> String {
-    let base = format!(
-        "{} — {} ({active_count})",
-        member.display_name,
-        load_level_name(level)
-    );
-    if overdue_count > 0 {
-        format!("{base}, просрочено: {overdue_count}")
-    } else {
-        base
-    }
-}
-
-fn summary_description(
-    member: &TeamMember,
-    tracked_issues: &[&Issue],
-    redmine_base_url: &url::Url,
-    in_progress_count: usize,
-    overdue_count: usize,
-) -> String {
-    let mut lines = vec![
-        format!("Исполнитель: {}", member.display_name),
-        format!("Задач в работе: {in_progress_count}"),
-        format!("Всего отображаемых задач: {}", tracked_issues.len()),
-    ];
-    if tracked_issues.is_empty() {
-        lines.push("Задач нет".to_owned());
-    } else {
-        lines.push("Задачи:".to_owned());
-        // The snapshot is already sorted by issue id, so this list stays
-        // deterministic without an extra sort.
-        for issue in tracked_issues {
-            let link = issue_url(redmine_base_url, issue.id).to_string();
-            match crate::domain::event_date_range(issue) {
-                Ok(None) => lines.push(format!(
-                    "- {} — {link} — даты не указаны",
-                    issue.status.name
-                )),
-                Err(_) => lines.push(format!(
-                    "- {} — {link} — неверный диапазон дат",
-                    issue.status.name
-                )),
-                Ok(Some(_)) => {
-                    lines.push(format!("- {} — {link}", issue.status.name));
-                }
-            }
-        }
-    }
-    if overdue_count > 0 {
-        lines.push(format!("Просрочено задач в работе: {overdue_count}"));
-    }
-    lines.push("Управляется автоматически. Не редактировать.".to_owned());
-    lines.join("\n")
-}
-
 fn load_label(level: LoadLevel, active_count: usize) -> String {
     format!("{} ({active_count})", load_level_name(level))
 }
@@ -614,8 +343,6 @@ fn render_calendar(uid: String, event: Event) -> EventPayload {
 pub enum CalendarError {
     #[error(transparent)]
     IssueDate(#[from] crate::domain::IssueDateError),
-    #[error("issue has no dates and cannot become a calendar event")]
-    IssueWithoutDates,
 }
 
 /// Re-renders an existing all-day `VEVENT` payload with new inclusive
@@ -763,28 +490,6 @@ mod tests {
             .expect("valid timestamp")
     }
 
-    fn issue(id: u64, start: Option<NaiveDate>, due: Option<NaiveDate>) -> Issue {
-        Issue {
-            id,
-            project: Reference {
-                id: 12,
-                name: "Orchestra".to_owned(),
-            },
-            status: Reference {
-                id: 3,
-                name: "В работе".to_owned(),
-            },
-            assigned_to: Some(Reference {
-                id: 17,
-                name: "Иван Иванов".to_owned(),
-            }),
-            start_date: start,
-            due_date: due,
-            created_on: timestamp(),
-            updated_on: timestamp(),
-        }
-    }
-
     fn member() -> TeamMember {
         TeamMember {
             redmine_user_id: 17,
@@ -814,86 +519,26 @@ mod tests {
         }
     }
 
-    fn task_payload(overdue: bool) -> EventPayload {
-        let spec = build_task_event(
-            &issue(381, Some(date(13)), Some(date(24))),
-            &member(),
-            LoadLevel::High,
-            3,
-            true,
-            overdue,
-            &colors(),
-            ctx(0),
-        )
-        .expect("task event must build");
-        spec.render(timestamp(), 4).expect("render")
-    }
-
-    #[test]
-    fn renders_full_document_with_crlf_endings() {
-        let payload = task_payload(false);
-        assert!(payload.ics.starts_with("BEGIN:VCALENDAR\r\n"));
-        assert!(payload.ics.ends_with("END:VCALENDAR\r\n"));
-        assert!(!payload.ics.ends_with("\r\n\r\n"));
-        assert!(
-            !payload
-                .ics
-                .as_bytes()
-                .windows(2)
-                .any(|pair| pair == b"\n\r")
-        );
-        // Every LF must be part of a CRLF pair: no bare line feeds allowed.
-        let without_crlf = payload.ics.replace("\r\n", "");
-        assert!(
-            !without_crlf.contains('\n'),
-            "bare LF found in iCalendar output"
-        );
-    }
-
-    #[test]
-    fn sets_stable_uid_and_producer() {
-        let payload = task_payload(false);
-        let ics = &payload.ics;
-        assert!(ics.contains("UID:rm-alt-orchestra-issue-381@redmine-nextcloud-sync"));
-        assert!(ics.contains(&format!("PRODID:{PRODUCER_ID}")));
-        assert_eq!(
-            payload.uid,
-            "rm-alt-orchestra-issue-381@redmine-nextcloud-sync"
-        );
-    }
-
-    #[test]
-    fn renders_all_day_range_with_exclusive_end() {
-        let payload = task_payload(false);
-        let ics = &payload.ics;
-        assert!(ics.contains("DTSTART;VALUE=DATE:20260713"));
-        assert!(ics.contains("DTEND;VALUE=DATE:20260725"));
-    }
-
-    #[test]
-    fn marks_events_transparent_and_confirmed() {
-        let payload = task_payload(false);
-        let ics = &payload.ics;
-        assert!(ics.contains("TRANSP:TRANSPARENT"));
-        assert!(ics.contains("STATUS:CONFIRMED"));
-        assert!(!ics.contains("ATTENDEE"));
-        assert!(!ics.contains("VALARM"));
-        assert!(!ics.contains("ORGANIZER"));
-    }
-
-    #[test]
-    fn renders_summary_and_description_with_cyrillic() {
-        let payload = task_payload(false);
-        let unfolded = unfold(&payload.ics);
-        let summary = property_value(&unfolded, "SUMMARY");
-        assert_eq!(
-            summary,
-            "[Иван Иванов] В работе · https://redmine.example.test/issues/381 · высокая загрузка (3)"
-        );
-        let description = property_value(&unfolded, "DESCRIPTION");
-        assert!(description.contains("Источник: Redmine"));
-        assert!(description.contains("Ссылка на задачу: https://redmine.example.test/issues/381"));
-        assert!(description.contains("Задач в работе у сотрудника: 3 (высокая загрузка)"));
+    fn issue(id: u64, start: Option<NaiveDate>, due: Option<NaiveDate>) -> Issue {
+        Issue {
+            id,
+            project: Reference {
+                id: 12,
+                name: "Orchestra".to_owned(),
+            },
+            status: Reference {
+                id: 3,
+                name: "В работе".to_owned(),
+            },
+            assigned_to: Some(Reference {
+                id: 17,
+                name: "Иван Иванов".to_owned(),
+            }),
+            start_date: start,
+            due_date: due,
+            created_on: timestamp(),
+            updated_on: timestamp(),
+        }
     }
 
     /// Reassembles folded lines and unescapes Text values for assertions.
@@ -941,238 +586,6 @@ mod tests {
             }
         }
         out
-    }
-
-    #[test]
-    fn overdue_event_uses_black_color_prefix_and_category() {
-        let payload = task_payload(true);
-        let ics = &payload.ics;
-        let unfolded = unfold(ics);
-        assert_eq!(
-            property_value(&unfolded, "SUMMARY"),
-            "⚠ ПРОСРОЧЕНО · [Иван Иванов] В работе · https://redmine.example.test/issues/381 · высокая загрузка (3)"
-        );
-        assert!(ics.contains("COLOR:#000000"));
-        assert_eq!(
-            property_value(&unfolded, "CATEGORIES"),
-            "REDMINE,WORKLOAD,LOAD_HIGH,OVERDUE"
-        );
-        assert!(ics.contains("X-REDMINE-OVERDUE:TRUE"));
-    }
-
-    #[test]
-    fn non_overdue_event_uses_load_color() {
-        let payload = task_payload(false);
-        assert!(payload.ics.contains("COLOR:#E53935"));
-        assert!(!payload.ics.contains("OVERDUE"));
-        assert!(!payload.ics.contains("X-REDMINE-OVERDUE"));
-    }
-
-    #[test]
-    fn keeps_plain_values_unescaped() {
-        let payload = task_payload(false);
-        let ics = &payload.ics;
-        assert!(ics.contains("COLOR:#E53935") || ics.contains("COLOR:#000000"));
-        assert!(ics.contains("X-REDMINE-ISSUE-ID:381"));
-        assert!(ics.contains("URL:https://redmine.example.test/issues/381"));
-    }
-
-    #[test]
-    fn escapes_text_special_characters() {
-        let mut member = member();
-        member.display_name = "Иван; Иванов, \"Иванов\" \\ test".to_owned();
-        let issue = Issue {
-            assigned_to: Some(Reference {
-                id: 17,
-                name: member.display_name.clone(),
-            }),
-            ..issue(381, Some(date(13)), Some(date(24)))
-        };
-        let spec = build_task_event(
-            &issue,
-            &member,
-            LoadLevel::Low,
-            1,
-            true,
-            false,
-            &colors(),
-            ctx(0),
-        )
-        .expect("task event must build");
-        let payload = spec.render(timestamp(), 0).expect("render");
-
-        let ics = &payload.ics;
-        // SUMMARY is a Text property: ; , \ must be escaped.
-        assert!(ics.contains(r#"Иван\; Иванов\, "Иванов" \\ test"#));
-    }
-
-    #[test]
-    fn folds_long_lines() {
-        let long_name = "Очень ".repeat(30);
-        let mut member = member();
-        member.display_name = long_name.clone();
-        let issues = [
-            issue(1, Some(date(13)), Some(date(24))),
-            issue(2, Some(date(13)), Some(date(24))),
-            issue(3, Some(date(13)), Some(date(24))),
-        ];
-        let refs: Vec<&Issue> = issues.iter().collect();
-        let spec = build_member_summary_event(&member, &refs, 0, 0, date(25), &colors(), ctx(0))
-            .expect("summary must build");
-        let payload = spec.render(timestamp(), 0).expect("render");
-
-        let ics = &payload.ics;
-        assert!(ics.contains("\r\n "));
-        for line in ics.split_terminator("\r\n") {
-            if !line.starts_with(' ') {
-                assert!(line.len() <= 75, "unfolded line too long: {}", line.len());
-            }
-        }
-    }
-
-    #[test]
-    fn sets_sequence_and_timestamps_in_utc() {
-        let payload = task_payload(false);
-        let ics = &payload.ics;
-        assert!(ics.contains("SEQUENCE:4"));
-        assert!(ics.contains("DTSTAMP:20260713T090000Z"));
-        assert!(ics.contains("LAST-MODIFIED:20260713T090000Z"));
-    }
-
-    #[test]
-    fn builds_member_summary_with_zero_issues() {
-        let spec = build_member_summary_event(&member(), &[], 0, 0, date(25), &colors(), ctx(0))
-            .expect("summary must build");
-        let payload = spec.render(timestamp(), 0).expect("render");
-
-        let ics = &payload.ics;
-        let unfolded = unfold(ics);
-        assert_eq!(
-            property_value(&unfolded, "SUMMARY"),
-            "Иван Иванов — свободен (0)"
-        );
-        assert!(ics.contains("COLOR:#607D8B"));
-        assert_eq!(
-            property_value(&unfolded, "CATEGORIES"),
-            "REDMINE,WORKLOAD-SUMMARY,LOAD_FREE"
-        );
-        assert!(ics.contains("DTSTART;VALUE=DATE:20260725"));
-        assert!(ics.contains("DTEND;VALUE=DATE:20260726"));
-        assert!(!ics.contains("OVERDUE"));
-    }
-
-    #[test]
-    fn summary_lists_issue_ids_and_overdue_count() {
-        let issues = [
-            issue(101, Some(date(13)), Some(date(24))),
-            issue(102, Some(date(13)), Some(date(24))),
-            issue(103, Some(date(13)), Some(date(24))),
-        ];
-        let refs: Vec<&Issue> = issues.iter().collect();
-        let spec = build_member_summary_event(&member(), &refs, 3, 1, date(25), &colors(), ctx(0))
-            .expect("summary must build");
-        let payload = spec.render(timestamp(), 0).expect("render");
-
-        let unfolded = unfold(&payload.ics);
-        assert_eq!(
-            property_value(&unfolded, "SUMMARY"),
-            "Иван Иванов — высокая загрузка (3), просрочено: 1"
-        );
-        let description = property_value(&unfolded, "DESCRIPTION");
-        assert!(description.contains("Задач в работе: 3"));
-        assert!(description.contains("Всего отображаемых задач: 3"));
-        assert!(description.contains("- В работе — https://redmine.example.test/issues/101"));
-        assert!(description.contains("- В работе — https://redmine.example.test/issues/102"));
-        assert!(description.contains("- В работе — https://redmine.example.test/issues/103"));
-        assert!(description.contains("Просрочено задач в работе: 1"));
-    }
-
-    #[test]
-    fn task_without_dates_is_rejected() {
-        let result = build_task_event(
-            &issue(381, None, None),
-            &member(),
-            LoadLevel::Free,
-            0,
-            true,
-            false,
-            &colors(),
-            ctx(0),
-        );
-        assert!(matches!(result, Err(CalendarError::IssueWithoutDates)));
-    }
-
-    #[test]
-    fn task_with_start_after_due_is_rejected() {
-        let result = build_task_event(
-            &issue(381, Some(date(25)), Some(date(24))),
-            &member(),
-            LoadLevel::High,
-            3,
-            true,
-            false,
-            &colors(),
-            ctx(0),
-        );
-        assert!(matches!(result, Err(CalendarError::IssueDate(_))));
-    }
-
-    #[test]
-    fn due_only_renders_single_day_event() {
-        let spec = build_task_event(
-            &issue(381, None, Some(date(24))),
-            &member(),
-            LoadLevel::Low,
-            1,
-            true,
-            false,
-            &colors(),
-            ctx(0),
-        )
-        .expect("task event must build");
-        let payload = spec.render(timestamp(), 0).expect("render");
-        let ics = &payload.ics;
-        assert!(ics.contains("DTSTART;VALUE=DATE:20260724"));
-        assert!(ics.contains("DTEND;VALUE=DATE:20260725"));
-    }
-
-    #[test]
-    fn start_only_renders_single_day_event_and_missing_due_note() {
-        let spec = build_task_event(
-            &issue(381, Some(date(13)), None),
-            &member(),
-            LoadLevel::Low,
-            1,
-            true,
-            false,
-            &colors(),
-            ctx(0),
-        )
-        .expect("task event must build");
-        let payload = spec.render(timestamp(), 0).expect("render");
-        let ics = &payload.ics;
-        assert!(ics.contains("DTSTART;VALUE=DATE:20260713"));
-        assert!(ics.contains("DTEND;VALUE=DATE:20260714"));
-        assert!(ics.contains("Срок завершения: не указан"));
-    }
-
-    #[test]
-    fn description_never_contains_issue_subject() {
-        // The domain model has no subject field at all; this test pins the
-        // privacy boundary by asserting the rendered description only uses
-        // ids, dates and the assignee name.
-        let payload = task_payload(false);
-        assert!(!payload.ics.contains("secret"));
-        let description = property_value(&unfold(&payload.ics), "DESCRIPTION");
-        assert!(description.contains("https://redmine.example.test/issues/381"));
-        assert!(description.contains("Иван Иванов"));
-    }
-
-    #[test]
-    fn payload_is_deterministic_for_identical_inputs() {
-        let a = task_payload(false);
-        let b = task_payload(false);
-        assert_eq!(a.ics, b.ics);
     }
 
     fn member_day_spec(issues: &[Issue], indices: &[usize]) -> EventSpec {

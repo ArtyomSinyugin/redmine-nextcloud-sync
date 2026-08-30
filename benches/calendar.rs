@@ -1,4 +1,4 @@
-//! Baseline benchmark: event fingerprint and ICS serialization.
+//! Baseline benchmark: member-day spec build, fingerprint and ICS rendering.
 
 use chrono::{NaiveDate, TimeZone, Utc};
 use divan::black_box;
@@ -6,36 +6,38 @@ use std::sync::OnceLock;
 use url::Url;
 
 use redmine_nextcloud_sync::{
-    calendar::{ColorPalette, RenderContext, build_task_event},
+    calendar::{ColorPalette, RenderContext, StatusOrder, build_member_day_event},
     domain::{Issue, LoadLevel, Reference, TeamMember},
 };
 
-fn issue() -> Issue {
-    Issue {
-        id: 381,
-        project: Reference {
-            id: 12,
-            name: "P".to_owned(),
-        },
-        status: Reference {
-            id: 3,
-            name: "В работе".to_owned(),
-        },
-        assigned_to: Some(Reference {
-            id: 17,
-            name: "Иван Иванов".to_owned(),
-        }),
-        start_date: Some(NaiveDate::from_ymd_opt(2026, 7, 13).expect("date")),
-        due_date: Some(NaiveDate::from_ymd_opt(2026, 7, 24).expect("date")),
-        created_on: Utc
-            .with_ymd_and_hms(2026, 7, 10, 9, 0, 0)
-            .single()
-            .expect("timestamp"),
-        updated_on: Utc
-            .with_ymd_and_hms(2026, 7, 13, 9, 0, 0)
-            .single()
-            .expect("timestamp"),
-    }
+fn issues(count: usize) -> Vec<Issue> {
+    (0..count)
+        .map(|index| Issue {
+            id: u64::try_from(index + 1).expect("id fits"),
+            project: Reference {
+                id: 12,
+                name: "P".to_owned(),
+            },
+            status: Reference {
+                id: if index % 2 == 0 { 3 } else { 4 },
+                name: "В работе".to_owned(),
+            },
+            assigned_to: Some(Reference {
+                id: 17,
+                name: "Иван Иванов".to_owned(),
+            }),
+            start_date: None,
+            due_date: Some(NaiveDate::from_ymd_opt(2026, 8, 30).expect("date")),
+            created_on: Utc
+                .with_ymd_and_hms(2026, 7, 10, 9, 0, 0)
+                .single()
+                .expect("timestamp"),
+            updated_on: Utc
+                .with_ymd_and_hms(2026, 7, 13, 9, 0, 0)
+                .single()
+                .expect("timestamp"),
+        })
+        .collect()
 }
 
 fn member() -> TeamMember {
@@ -59,7 +61,8 @@ fn colors() -> ColorPalette {
 static BASE_URL: OnceLock<Url> = OnceLock::new();
 
 struct Fixture {
-    issue: Issue,
+    issues: Vec<Issue>,
+    indices: Vec<usize>,
     member: TeamMember,
     colors: ColorPalette,
     dtstamp: chrono::DateTime<Utc>,
@@ -71,8 +74,10 @@ fn fixture() -> Fixture {
         .with_ymd_and_hms(2026, 7, 13, 9, 0, 0)
         .single()
         .expect("timestamp");
+    let issues = issues(4);
     Fixture {
-        issue: issue(),
+        indices: (0..issues.len()).collect(),
+        issues,
         member: member(),
         colors: colors(),
         dtstamp,
@@ -87,57 +92,41 @@ fn fixture() -> Fixture {
     }
 }
 
+fn build_member_day(f: &Fixture) -> redmine_nextcloud_sync::calendar::EventSpec {
+    build_member_day_event(
+        &f.member,
+        NaiveDate::from_ymd_opt(2026, 8, 30).expect("date"),
+        2,
+        LoadLevel::Normal,
+        &f.issues,
+        &f.indices,
+        &StatusOrder {
+            in_progress: &[3],
+            additional: &[4],
+        },
+        &f.colors,
+        f.ctx,
+    )
+    .expect("event")
+}
+
 #[divan::bench]
-fn build_task_spec(bencher: divan::Bencher) {
+fn build_member_day_spec(bencher: divan::Bencher) {
     let f = fixture();
-    bencher.bench(|| {
-        black_box(
-            build_task_event(
-                &f.issue,
-                &f.member,
-                LoadLevel::High,
-                3,
-                true,
-                false,
-                &f.colors,
-                f.ctx,
-            )
-            .expect("event"),
-        )
-    });
+    bencher.bench(|| black_box(build_member_day(&f)));
 }
 
 #[divan::bench]
 fn spec_fingerprint(bencher: divan::Bencher) {
     let f = fixture();
-    let spec = build_task_event(
-        &f.issue,
-        &f.member,
-        LoadLevel::High,
-        3,
-        true,
-        false,
-        &f.colors,
-        f.ctx,
-    )
-    .expect("event");
+    let spec = build_member_day(&f);
     bencher.bench(|| black_box(spec.fingerprint()));
 }
 
 #[divan::bench]
-fn render_task_event(bencher: divan::Bencher) {
+fn render_member_day_event(bencher: divan::Bencher) {
     let f = fixture();
-    let spec = build_task_event(
-        &f.issue,
-        &f.member,
-        LoadLevel::High,
-        3,
-        true,
-        false,
-        &f.colors,
-        f.ctx,
-    )
-    .expect("event");
+    let spec = build_member_day(&f);
     bencher.bench(|| black_box(spec.render(f.dtstamp, 0).expect("render")));
 }
 

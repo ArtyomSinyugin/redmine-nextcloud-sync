@@ -128,7 +128,7 @@ pub async fn sync_cycle(
                 .last_success_timestamp_seconds
                 .set(dtstamp.timestamp());
             runtime.readiness.success(dtstamp.timestamp());
-            update_gauges(&outcome.workload, &runtime.team);
+            update_gauges(&outcome.projection, &runtime.team);
         }
         Err(error) => {
             global_metrics()
@@ -144,20 +144,25 @@ pub async fn sync_cycle(
     result
 }
 
-fn update_gauges(snapshot: &crate::domain::WorkloadSnapshot, team: &[TeamMember]) {
+/// Updates the Prometheus gauges from the cycle's daily projection. The
+/// `active_*` gauges count in-progress (WIP) issues of the today cells only;
+/// `overdue_issues` is an independent diagnostic (in-progress with
+/// `due < today`) that never affects the member-day WIP level.
+fn update_gauges(projection: &crate::domain::MemberDayProjection, team: &[TeamMember]) {
     let metrics = global_metrics();
-    // The `active_*` gauges count in-progress (WIP) issues only; display-only
-    // tracked statuses never affect them.
-    let active_in_team = snapshot
+    let day_count = projection.window.day_count();
+    // Today's cells are row 0 of each member's row-major block.
+    let today_cells: Vec<(&crate::domain::TeamMember, &crate::domain::MemberDayCell)> = projection
         .members
         .iter()
-        .map(|m| m.in_progress_issue_count)
-        .sum::<usize>();
-    let overdue_in_team = snapshot
-        .members
+        .enumerate()
+        .map(|(index, member)| (member, &projection.cells[index * day_count]))
+        .collect();
+    let active_in_team: usize = today_cells
         .iter()
-        .map(|m| m.overdue_issue_count)
-        .sum::<usize>();
+        .map(|(_, cell)| cell.in_progress_count)
+        .sum();
+    let overdue_in_team: usize = today_cells.iter().map(|(_, cell)| cell.overdue_count).sum();
 
     metrics
         .team_members
@@ -168,29 +173,28 @@ fn update_gauges(snapshot: &crate::domain::WorkloadSnapshot, team: &[TeamMember]
     metrics
         .overdue_issues
         .set(i64::try_from(overdue_in_team).unwrap_or(0));
-    metrics
-        .issues_without_dates
-        .set(i64::try_from(snapshot.diagnostics.issues_without_dates).unwrap_or(0));
+    // `issues_without_dates` is no longer a diagnostic of the daily model:
+    // undated tasks are open-ended rows, not data-quality problems.
+    metrics.issues_without_dates.set(0);
     metrics
         .issues_invalid_date_range
-        .set(i64::try_from(snapshot.diagnostics.issues_invalid_date_range).unwrap_or(0));
+        .set(i64::try_from(projection.diagnostics.invalid_date_ranges).unwrap_or(0));
     metrics
         .issues_unassigned
-        .set(i64::try_from(snapshot.diagnostics.issues_unassigned).unwrap_or(0));
+        .set(i64::try_from(projection.diagnostics.unassigned).unwrap_or(0));
     metrics
         .issues_outside_team
-        .set(i64::try_from(snapshot.diagnostics.issues_outside_team).unwrap_or(0));
+        .set(i64::try_from(projection.diagnostics.outside_team).unwrap_or(0));
 
     // prometheus-client has no per-family reset, so members that disappeared
     // from the configuration are explicitly zeroed instead of keeping a stale
     // value; present members are set to their current load.
-    let loads: std::collections::HashMap<u64, (usize, usize)> = snapshot
-        .members
+    let loads: std::collections::HashMap<u64, (usize, usize)> = today_cells
         .iter()
-        .map(|member| {
+        .map(|(member, cell)| {
             (
-                member.member.redmine_user_id,
-                (member.in_progress_issue_count, member.overdue_issue_count),
+                member.redmine_user_id,
+                (cell.in_progress_count, cell.overdue_count),
             )
         })
         .collect();
@@ -316,36 +320,38 @@ pub async fn poll_loop(runtime: Arc<Runtime>, mut cancel: tokio::sync::watch::Re
         let succeeded = match &result {
             Ok(outcome) => {
                 backoff = 0;
-                let tracked_in_team = outcome
-                    .workload
+                let projection = &outcome.projection;
+                let day_count = projection.window.day_count();
+                // Today's cells are row 0 of each member's row-major block.
+                let tracked_in_team: usize = projection
                     .members
                     .iter()
-                    .map(|member| member.tracked_issue_indices.len())
-                    .sum::<usize>();
-                let in_progress_in_team = outcome
-                    .workload
+                    .enumerate()
+                    .map(|(index, _)| projection.cells[index * day_count].issue_indices.len())
+                    .sum();
+                let in_progress_in_team: usize = projection
                     .members
                     .iter()
-                    .map(|member| member.in_progress_issue_count)
-                    .sum::<usize>();
+                    .enumerate()
+                    .map(|(index, _)| projection.cells[index * day_count].in_progress_count)
+                    .sum();
                 tracing::info!(
                     run_id = %dtstamp,
                     fetched_issues = outcome.fetched_issues,
                     tracked_in_team,
                     in_progress_in_team,
-                    issues_outside_team = outcome.workload.diagnostics.issues_outside_team,
-                    issues_unassigned = outcome.workload.diagnostics.issues_unassigned,
+                    issues_outside_team = projection.diagnostics.outside_team,
+                    issues_unassigned = projection.diagnostics.unassigned,
                     created = outcome.created,
                     updated = outcome.updated,
                     deleted = outcome.deleted,
                     duration_ms = started.elapsed().as_millis(),
                     "sync completed"
                 );
-                if in_progress_in_team == 0 && outcome.workload.diagnostics.issues_outside_team > 0
-                {
+                if in_progress_in_team == 0 && projection.diagnostics.outside_team > 0 {
                     tracing::warn!(
                         fetched_issues = outcome.fetched_issues,
-                        issues_outside_team = outcome.workload.diagnostics.issues_outside_team,
+                        issues_outside_team = projection.diagnostics.outside_team,
                         "no Redmine assignee matches the enabled team; verify teamMembers.redmineUserId"
                     );
                 }

@@ -235,15 +235,19 @@ async fn sync_once(app: &Application, dry_run: bool) -> Result<()> {
             outcome.legacy_truncated, outcome.legacy_deleted
         );
         println!("  frozen_past_ignored=0");
-        for member in &outcome.workload.members {
+        let projection = &outcome.projection;
+        let day_count = projection.window.day_count();
+        for (index, member) in projection.members.iter().enumerate() {
+            // The today cell is row 0 of the member's row-major block.
+            let cell = &projection.cells[index * day_count];
             println!(
                 "  member {} {}: tracked={} active={} overdue={} load={:?}",
-                member.member.redmine_user_id,
-                member.member.display_name,
-                member.tracked_issue_indices.len(),
-                member.in_progress_issue_count,
-                member.overdue_issue_count,
-                member.level
+                member.redmine_user_id,
+                member.display_name,
+                cell.issue_indices.len(),
+                cell.in_progress_count,
+                cell.overdue_count,
+                cell.level
             );
         }
     } else {
