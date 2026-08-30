@@ -97,6 +97,7 @@ pub fn reconcile(
         if managed.kind() == crate::sync::ManagedKind::MemberDay {
             let object_date = member_day_object_date(managed.object_id());
             if object_date.is_some_and(|date| date < today) {
+                plan.frozen_past_ignored += 1;
                 continue;
             }
         }

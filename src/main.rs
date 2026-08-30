@@ -234,7 +234,7 @@ async fn sync_once(app: &Application, dry_run: bool) -> Result<()> {
             "  legacy_truncate={} legacy_delete={}",
             outcome.legacy_truncated, outcome.legacy_deleted
         );
-        println!("  frozen_past_ignored=0");
+        println!("  frozen_past_ignored={}", outcome.frozen_past_ignored);
         let projection = &outcome.projection;
         let day_count = projection.window.day_count();
         for (index, member) in projection.members.iter().enumerate() {

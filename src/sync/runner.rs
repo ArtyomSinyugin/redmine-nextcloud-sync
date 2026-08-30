@@ -30,6 +30,8 @@ pub struct SyncOutcome {
     /// One-time legacy cutover counters (zero after the first post-cutover run).
     pub legacy_truncated: usize,
     pub legacy_deleted: usize,
+    /// Frozen past member-day rows skipped by reconciliation.
+    pub frozen_past_ignored: usize,
     /// The single daily projection built for this cycle (today view = row 0).
     pub projection: crate::domain::MemberDayProjection,
 }
@@ -114,6 +116,7 @@ pub async fn run_sync_dry_run(
             deleted: plan.deletes.len(),
             legacy_truncated: plan.legacy_truncations.len(),
             legacy_deleted: plan.legacy_deletes.len(),
+            frozen_past_ignored: plan.frozen_past_ignored,
             projection: workload,
         },
         plan,
@@ -220,6 +223,7 @@ async fn apply_plan(inputs: ApplyPlan<'_>) -> Result<SyncOutcome, Error> {
         deleted: 0,
         legacy_truncated: 0,
         legacy_deleted: 0,
+        frozen_past_ignored: plan.frozen_past_ignored,
         projection,
     };
     let mut deletes: Vec<(String, String, String)> = plan

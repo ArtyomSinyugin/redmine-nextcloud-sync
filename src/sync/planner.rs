@@ -132,6 +132,8 @@ pub struct SyncPlan {
     pub legacy_deletes: Vec<PlannedLegacyDelete>,
     /// Legacy objects straddling today, truncated to `DTEND = today`.
     pub legacy_truncations: Vec<PlannedLegacyTruncate>,
+    /// Frozen past member-day rows skipped by reconciliation (dry-run report).
+    pub frozen_past_ignored: usize,
     /// SQLite metadata keys removed in the same batch as the plan.
     pub orphaned_state: Vec<StateObjectKey>,
 }
