@@ -1,4 +1,5 @@
 use chrono::{DateTime, Days, NaiveDate, Utc};
+use chrono_tz::Tz;
 use thiserror::Error;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,6 +80,51 @@ pub fn is_overdue(issue: &Issue, today: NaiveDate, in_progress_status_ids: &[u64
         && issue.due_date.is_some_and(|due| due < today)
 }
 
+/// The inclusive applicability interval of a tracked issue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IssueSchedule {
+    pub start: NaiveDate,
+    /// `None` means an open-ended (undated) task that applies from `start`
+    /// until its status or assignee changes.
+    pub end_exclusive: Option<NaiveDate>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum IssueScheduleError {
+    #[error("due date {due} is earlier than effective start {start}")]
+    EndBeforeStart { start: NaiveDate, due: NaiveDate },
+    #[error("cannot represent the exclusive end date after {date}")]
+    EndOverflow { date: NaiveDate },
+}
+
+/// Compute which calendar dates an issue applies to.
+///
+/// Undated issues are open-ended from their local creation date; dated issues
+/// apply only inside their inclusive interval, clamped by the creation date.
+///
+/// # Errors
+///
+/// Returns [`IssueScheduleError::EndBeforeStart`] when the due date is earlier
+/// than the effective start and [`IssueScheduleError::EndOverflow`] when the
+/// exclusive end date cannot be represented.
+pub fn issue_schedule(issue: &Issue, timezone: Tz) -> Result<IssueSchedule, IssueScheduleError> {
+    let created = issue.created_on.with_timezone(&timezone).date_naive();
+    let start = issue.start_date.map_or(created, |start| start.max(created));
+    let end_exclusive = match issue.due_date {
+        Some(due) => {
+            if due < start {
+                return Err(IssueScheduleError::EndBeforeStart { start, due });
+            }
+            Some(next_day(due).map_err(|_| IssueScheduleError::EndOverflow { date: due })?)
+        }
+        None => None,
+    };
+    Ok(IssueSchedule {
+        start,
+        end_exclusive,
+    })
+}
+
 fn next_day(date: NaiveDate) -> Result<NaiveDate, IssueDateError> {
     date.checked_add_days(Days::new(1))
         .ok_or(IssueDateError::EndDateOverflow { date })
@@ -90,11 +136,25 @@ mod tests {
 
     use super::*;
 
+    type Case = (
+        Option<u32>,
+        Option<u32>,
+        Result<IssueSchedule, IssueScheduleError>,
+    );
+
     fn date(day: u32) -> NaiveDate {
         NaiveDate::from_ymd_opt(2026, 7, day).expect("test date must be valid")
     }
 
     fn issue(start_date: Option<NaiveDate>, due_date: Option<NaiveDate>) -> Issue {
+        issue_created(start_date, due_date, 10)
+    }
+
+    fn issue_created(
+        start_date: Option<NaiveDate>,
+        due_date: Option<NaiveDate>,
+        created_day: u32,
+    ) -> Issue {
         Issue {
             id: 381,
             project: Reference {
@@ -109,7 +169,7 @@ mod tests {
             start_date,
             due_date,
             created_on: Utc
-                .with_ymd_and_hms(2026, 7, 10, 9, 0, 0)
+                .with_ymd_and_hms(2026, 7, created_day, 9, 0, 0)
                 .single()
                 .expect("test timestamp must be valid"),
             updated_on: Utc
@@ -163,6 +223,116 @@ mod tests {
             event_date_range(&issue(Some(date(25)), Some(date(24)))),
             Err(IssueDateError::StartAfterDue { .. })
         ));
+    }
+
+    /// Table from the member-day plan: created = 2026-07-10, timezone UTC.
+    #[test]
+    fn issue_schedule_matrix() {
+        let tz = Tz::UTC;
+        let cases: [Case; 8] = [
+            // (start, due, expected schedule) — created = 2026-07-10.
+            (
+                None,
+                None,
+                Ok(IssueSchedule {
+                    start: date(10),
+                    end_exclusive: None,
+                }),
+            ),
+            (
+                Some(12),
+                None,
+                Ok(IssueSchedule {
+                    start: date(12),
+                    end_exclusive: None,
+                }),
+            ),
+            (
+                Some(1),
+                None,
+                Ok(IssueSchedule {
+                    start: date(10),
+                    end_exclusive: None,
+                }),
+            ),
+            (
+                None,
+                Some(15),
+                Ok(IssueSchedule {
+                    start: date(10),
+                    end_exclusive: Some(date(16)),
+                }),
+            ),
+            (
+                Some(12),
+                Some(15),
+                Ok(IssueSchedule {
+                    start: date(12),
+                    end_exclusive: Some(date(16)),
+                }),
+            ),
+            (
+                Some(1),
+                Some(15),
+                Ok(IssueSchedule {
+                    start: date(10),
+                    end_exclusive: Some(date(16)),
+                }),
+            ),
+            (
+                Some(15),
+                Some(12),
+                Err(IssueScheduleError::EndBeforeStart {
+                    start: date(15),
+                    due: date(12),
+                }),
+            ),
+            (
+                None,
+                Some(9),
+                Err(IssueScheduleError::EndBeforeStart {
+                    start: date(10),
+                    due: date(9),
+                }),
+            ),
+        ];
+        for (start_day, due_day, expected) in cases {
+            let issue = issue_created(start_day.map(date), due_day.map(date), 10);
+            assert_eq!(
+                issue_schedule(&issue, tz),
+                expected,
+                "case start={start_day:?} due={due_day:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_due_on_max_date_overflow() {
+        let issue = Issue {
+            due_date: Some(NaiveDate::MAX),
+            ..issue(None, None)
+        };
+        assert!(matches!(
+            issue_schedule(&issue, Tz::UTC),
+            Err(IssueScheduleError::EndOverflow { .. })
+        ));
+    }
+
+    #[test]
+    fn created_on_uses_the_configured_timezone() {
+        // 2026-07-29T21:30:00Z is already 2026-07-30 in Europe/Moscow.
+        let issue = Issue {
+            created_on: Utc
+                .with_ymd_and_hms(2026, 7, 29, 21, 30, 0)
+                .single()
+                .expect("test timestamp must be valid"),
+            ..issue(None, None)
+        };
+        let schedule = issue_schedule(&issue, Tz::Europe__Moscow).expect("valid schedule");
+        assert_eq!(
+            schedule.start,
+            NaiveDate::from_ymd_opt(2026, 7, 30).expect("date")
+        );
     }
 
     #[test]
